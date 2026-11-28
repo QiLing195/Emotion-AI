@@ -8,6 +8,7 @@ import type { AppraisalJob, CircuitState, MemoryQuery, MemoryCandidate, TrackMet
 import type { TaskControl, TaskReceipt, TaskTransition } from './taskTypes.ts';
 import type { ChatTurn } from './chatTypes.ts';
 import type { PersonaState, RoleInteraction, RoleRelationship } from './characterIsolation.ts';
+import type { ExperimentRecord, Promotion, ReplayRun } from './m5Types.ts';
 
 export type GrantIdentity = Readonly<{
   sourceId: string;
@@ -121,7 +122,13 @@ export interface M1ReadTransaction extends DaoReadTransaction {
   collectionStopped(source: CollectionIdentity): boolean;
   collectionFences(): readonly CollectionIdentity[];
   profileVersion(): number;
+  experiment(): ExperimentRecord | null;
+  experimentBySourceKey(sourceKey: string): ExperimentRecord | null;
+  hasScopeData(): boolean;
+  replayRun(id: string): ReplayRun | null;
+  promotions(): readonly Promotion[];
   chatTurn(key: string): ChatTurn | null;
+  chatTurnForEntity(id: string): ChatTurn | null;
   trackMetrics(): readonly TrackMetrics[];
   getAppraisalJob(jobId: string): AppraisalJob | null;
   appraisalJobs(): readonly AppraisalJob[];
@@ -148,6 +155,9 @@ export interface M1WriteTransaction extends M1ReadTransaction, DaoWriteTransacti
   saveChatTurn(turn: ChatTurn): void;
   bumpProfileVersion(minimum?: number): void;
   saveProfileBody(id: string, body: JsonObject): void;
+  saveExperiment(record: ExperimentRecord): void;
+  saveReplayRun(run: ReplayRun): void;
+  savePromotion(record: Promotion): void;
   enqueue(notification: RuntimeNotification): void;
   keepBackup(sha256: string, stateVersion: number, createdAt: string): void;
   setTrackMetrics(value: TrackMetrics): void;
@@ -164,6 +174,8 @@ export interface M1PersistencePort extends DaoPersistencePort {
   health(env: DaoEnv): Promise<DaoResponseData<'getHealth'>['sqlite']>;
   dueTaskScopes(env: DaoEnv, now: number, limit: number): Promise<readonly DaoScope[]>;
   compactDeleted(env: DaoEnv): Promise<void>;
+  writeExperiment<T>(scope: DaoScope, operation: (tx: M1WriteTransaction) => Promise<T> | T): Promise<T>;
+  experimentForSource(scope: DaoScope, id: string): Promise<ExperimentRecord | null>;
 }
 
 export type ManualRecord = DaoRequestBody<'createDataRecord'>;

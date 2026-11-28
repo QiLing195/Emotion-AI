@@ -1,10 +1,19 @@
 import express from 'express';
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
+import { existsSync, linkSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { signSessionToken } from './sessionAuth.ts';
+import { signPromotionApproval } from './promotionApproval.ts';
+import { StateCoordinator } from './stateCoordinator.ts';
 import { createDaoRouter } from './router.ts';
 import { deferred, scope, secret, temporaryDatabase } from './testSupport.ts';
 import type { ModelProvider } from './modelProvider.ts';
+import { contractOperations } from '../contracts/dao-v31/index.ts';
+import type { DaoScope } from '../contracts/dao-v31/index.ts';
+
+const approvalSigner = 'c'.repeat(64);
 
 const grant = {
   sourceId: 'journal', sensitivity: 'Personal', purposes: ['self-record'],
@@ -19,27 +28,28 @@ const record = {
 
 async function withClient(work: (client: {
   runtime: ReturnType<typeof createDaoRouter>['runtime'];
+  store: ReturnType<typeof createDaoRouter>['store'];
   call: (path: string, options?: RequestInit) => Promise<Response>;
+  scoped: (scope: DaoScope, path: string, options?: RequestInit) => Promise<Response>;
   stream: (lastId?: string) => Promise<{ response: Response; next: () => Promise<string>; stop: () => Promise<void> }>;
 }) => Promise<void>, directory?: string, leaseSeconds = 60, modelProvider?: ModelProvider, clientScope = scope) {
   const tmp = directory ? undefined : temporaryDatabase();
-  const dao = createDaoRouter({ secret, directory: directory ?? tmp!.directory, ownerId: scope.ownerId, heartbeatMs: 15, pollMs: 5, modelProvider });
+  const dao = createDaoRouter({ secret, promotionSecret: approvalSigner, directory: directory ?? tmp!.directory,
+    ownerId: scope.ownerId, heartbeatMs: 15, pollMs: 5, modelProvider });
   const server = express().use('/api/dao', dao.router).listen(0, '127.0.0.1');
   try {
     await once(server, 'listening');
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('No TCP listener');
     const url = `http://127.0.0.1:${address.port}/api/dao`;
-    const session = signSessionToken(secret, clientScope, leaseSeconds);
-    const headers = {
-      Authorization: `Bearer ${session}`,
-      'X-Dao-Env': clientScope.env, 'X-Dao-Character-Id': clientScope.characterId, 'X-Dao-Session-Id': clientScope.sessionId,
-    };
-    const call = (path: string, opts: RequestInit = {}) => fetch(url + path, {
-      ...opts, headers: { ...headers, ...opts.headers }, signal: AbortSignal.timeout(5000),
+    const scoped = (target: DaoScope, path: string, opts: RequestInit = {}) => fetch(url + path, {
+      ...opts, headers: { Authorization: 'Bearer ' + signSessionToken(secret, target, leaseSeconds),
+        'X-Dao-Env': target.env, 'X-Dao-Character-Id': target.characterId, 'X-Dao-Session-Id': target.sessionId, ...opts.headers },
+      signal: AbortSignal.timeout(5000),
     });
+    const call = (path: string, opts?: RequestInit) => scoped(clientScope, path, opts);
     await work({
-      call, runtime: dao.runtime,
+      call, scoped, runtime: dao.runtime, store: dao.store,
       stream: async (lastId?: string) => {
         const response = await call('/stream', lastId ? { headers: { 'Last-Event-ID': lastId } } : undefined);
         if (!response.body) throw new Error('Missing stream body');
@@ -87,7 +97,7 @@ describe('M1 Android-compatible bearer and scoped HTTP API', () => {
     expect(valid.status).toBe(200);
     expect(await valid.json()).toMatchObject({
       ok: true, data: { env: 'prod', contractVersion: '3.1.0', sqlite: {
-        journalMode: 'wal', foreignKeys: true, busyTimeoutMs: 5000, fts5: true, schemaVersion: 5,
+        journalMode: 'wal', foreignKeys: true, busyTimeoutMs: 5000, fts5: true, schemaVersion: 6,
       } },
       meta: { consentVersion: 0, projectionVersion: '1.0.0' },
     });
@@ -630,4 +640,266 @@ describe('M4 authenticated user understanding', () => {
       process.stdout.write(`M4 acceptance: ${script.length} paired turns, ${contamination} contaminated replies, ${biased.signals.length}/${script.length} independent observations preserved\n`);
     } finally { temporary.remove(); }
   }, 15000);
+});
+
+describe('M5 reviewed replay and Obsidian wire contracts', () => {
+  it('rebuilds the committed hash, separates all three axes and returns seven export folders', async () => withClient(async ({ call }) => {
+    expect((await call('/consents/UserProvided', write('PUT', grant, 'm5-grant'))).status).toBe(200);
+    expect((await call('/data/records', write('POST', record, 'm5-record'))).status).toBe(201);
+    const state = (await (await call('/state/snapshot')).json()).data;
+    const replay = async (mode: string) => call('/replay/run', write('POST', { mode, expectedConsentVersion: 1 }, 'm5-' + mode));
+    const response = await replay('state');
+    expect(response.status).toBe(200);
+    expect((await response.json()).data).toMatchObject({ mode: 'state', status: 'completed', stateHash: state.stateHash,
+      realSideEffects: 0, resurrectedEntities: 0 });
+    const e2e = (await (await replay('e2e')).json()).data;
+    expect(Object.keys(e2e.evaluation)).toEqual(['userUnderstanding', 'characterGrowth', 'longTermSystem']);
+    expect(e2e).toMatchObject({ status: 'completed', realSideEffects: 0, resurrectedEntities: 0 });
+    const archive = await call('/export/obsidian?includeSensitiveRaw=false');
+    expect(archive.status).toBe(200);
+    expect(Object.keys((await archive.json()).data.sections)).toEqual([
+      '00-Inbox', '01-Raw', '02-Observation', '03-Cognitive', '04-Memory', '05-Character', '06-Experiment',
+    ]);
+  }));
+
+  it('mounts all 26 frozen HTTP operations on the real server', async () => withClient(async ({ call }) => {
+    const operations = Object.values(contractOperations);
+    expect(operations).toHaveLength(26);
+    for (const operation of operations) {
+      const path = operation.path.slice('/api/dao'.length).replace(/\{[^}]+\}/gu, '!');
+      const response = await call(path, operation.method === 'get' ? undefined
+        : write(operation.method === 'put' ? 'PUT' : 'POST', {}, 'route-inventory'));
+      expect(response.status, operation.method + ' ' + operation.path).not.toBe(404);
+      await response.body?.cancel();
+    }
+  }));
+
+  it('matches the committed hash at every prefix including the checkpoint boundary', async () => withClient(async ({ call, store }) => {
+    const coordinator = new StateCoordinator(store);
+    const hashes = [(await coordinator.current(scope)).hash];
+    const timestamp = new Date().toISOString();
+    for (let i = 1; i <= 128; i++) {
+      const entry = await coordinator.commit(scope, { eventId: 'integrity-' + i, eventType: 'ReplayRegressionEvent', source: 'replay-test',
+        occurredAt: timestamp, baseVersion: i - 1, consentVersion: 0, writeKind: 'commutative',
+        change: { kind: 'increment', key: 'replayCounter', amount: i } });
+      hashes.push(entry.stateHash);
+    }
+    for (const [throughSequence, stateHash] of hashes.entries()) {
+      const body = { mode: 'state', throughSequence, expectedConsentVersion: 0, projectionVersion: '1.0.0' };
+      const response = await call('/replay/run', write('POST', body, 'prefix-' + throughSequence));
+      expect(response.status).toBe(200);
+      expect((await response.json()).data).toMatchObject({ stateHash, realSideEffects: 0, resurrectedEntities: 0,
+        comparison: { throughSequence, matchesCommittedHistory: true } });
+    }
+    expect((await call('/replay/run', write('POST', { mode: 'state', expectedConsentVersion: 0, throughSequence: 129 }, 'out-of-prefix'))).status).toBe(400);
+    expect((await call('/replay/run', write('POST', { mode: 'state', expectedConsentVersion: 0, projectionVersion: '9.0.0' }, 'other-rules'))).status).toBe(400);
+    process.stdout.write('M5 State Replay acceptance: 129/129 prefixes match, including the 100-event checkpoint\n');
+  }), 20000);
+
+  it('rechecks recorded appraisal outputs with differences and zero live model calls', async () => {
+    let liveCalls = 0;
+    let recordedCalls = 0;
+    const model: ModelProvider = { async *reply() { liveCalls++; yield 'I read the message.'; } };
+    await withClient(async ({ call, runtime }) => {
+      const use = { sourceId: 'journal', category: 'UserProvided', sensitivity: 'Personal', purpose: 'self-record',
+        collectionMode: 'manual', permission: 'allowCharacterUse' } as const;
+      expect((await call('/consents/UserProvided', write('PUT', { ...grant, permissions: { ...grant.permissions, allowCharacterUse: true } }, 'replay-evidence'))).status).toBe(200);
+      expect((await call('/data/records', write('POST', record, 'replay-evidence-note'))).status).toBe(201);
+      const observed = (await (await call('/data/observations')).json()).data.items[0].observationId;
+      const evidence = [{ kind: 'observation', entityId: observed }] as const;
+      const run = async (mode: string, key: string, baselineRunId?: string) => {
+        const response = await call('/replay/run', write('POST', { mode, expectedConsentVersion: 1, ...(baselineRunId && { baselineRunId }) }, key));
+        expect(response.status).toBe(200);
+        return (await response.json()).data;
+      };
+      expect(await run('appraisal', 'appraisal-missing')).toMatchObject({ status: 'inconclusive' });
+      async function capture(name: string, signal: number) {
+        await runtime.affect.openTurn(scope, 'event-' + name, 'turn-' + name, 1);
+        await runtime.appraisals.enqueue(scope, { jobId: 'job-' + name, turnId: 'turn-' + name, eventId: 'event-' + name, use, evidence });
+        expect(await runtime.runAppraisal(scope, { evaluate: async () => {
+          recordedCalls++;
+          return { appraisal: { appraisalId: 'appraisal-' + name, eventId: 'event-' + name, goalCongruence: signal,
+            causalAgency: { self: 0.6, user: 0.2, environment: 0.2 }, perceivedIntent: 'unknown', fairness: 0.6,
+            controllability: 0.45, confidence: 0.8, evidence: [observed], intentEvidence: [] }, relationshipSignal: 0.7 };
+        } })).toMatchObject({ status: 'completed' });
+      }
+      await capture('first', -0.2);
+      const initial = await run('appraisal', 'first-recording');
+      expect(initial).toMatchObject({ status: 'completed', comparison: { appraisal: { modelOutputs: 1, ruleChanged: 0 } } });
+      await capture('second', 0.4);
+      const comparison = await run('appraisal', 'second-recording', initial.runId);
+      expect(comparison).toMatchObject({ realSideEffects: 0, resurrectedEntities: 0, comparison: {
+        appraisal: { modelOutputs: 2 }, baselineAppraisal: { modelOutputs: 1 }, appraisalHashMatchesBaseline: false,
+      } });
+      expect(await run('e2e', 'assessment-e2e-1')).toMatchObject({ status: 'completed', realSideEffects: 0, resurrectedEntities: 0 });
+      expect(recordedCalls).toBe(2);
+      expect(liveCalls).toBe(0);
+      await call('/consents/UserProvided', write('PUT', { ...grant, expectedConsentVersion: 1, permissions: {
+        ...grant.permissions, allowAnalysis: false, allowRead: false, allowUpload: false,
+      } }, 'revoke-appraisal-evidence'));
+      const revocation = await call('/replay/run', write('POST', { mode: 'appraisal', expectedConsentVersion: 2 }, 'replay-revoked'));
+      expect((await revocation.json()).data).toMatchObject({ status: 'inconclusive', realSideEffects: 0, resurrectedEntities: 0,
+        comparison: { appraisal: { modelOutputs: 0 } } });
+      expect(recordedCalls).toBe(2);
+    }, undefined, 60, model);
+  });
+
+  it('isolates experiment bytes and gates promotion on matching human approval and E2E evaluation', async () => {
+    const temp = temporaryDatabase();
+    const exp: DaoScope = { ...scope, env: 'exp', sessionId: 'experiment-target' };
+    const prodBytes = () => ['dao-prod.sqlite', 'dao-prod.sqlite-wal'].map((name) => {
+      const filepath = join(temp.directory, name);
+      return existsSync(filepath) ? createHash('sha256').update(readFileSync(filepath)).digest('hex') : null;
+    });
+    try {
+      await withClient(async ({ call, scoped }) => {
+        expect((await call('/consents/UserProvided', write('PUT', grant, 'exp-source-grant'))).status).toBe(200);
+        expect((await call('/data/records', write('POST', record, 'exp-source-record'))).status).toBe(201);
+        const state = (await (await call('/state/snapshot')).json()).data;
+        const baseline = (await (await call('/replay/run', write('POST', { mode: 'e2e', expectedConsentVersion: 1 }, 'exp-baseline'))).json()).data;
+        const before = prodBytes();
+        const target = { env: exp.env, characterId: exp.characterId, sessionId: exp.sessionId };
+        const snapshotBody = { target, expectedConsentVersion: 1 };
+        const create = await call('/experiments/snapshot', write('POST', snapshotBody, 'exp-create'));
+        expect(create.status).toBe(201);
+        const snapshot = (await create.json()).data;
+        expect(snapshot).toMatchObject({ sourceScope: scope, scope: exp, sourceHash: state.stateHash, status: 'isolated' });
+        expect((await (await call('/experiments/snapshot', write('POST', snapshotBody, 'exp-create'))).json()).data).toEqual(snapshot);
+        expect((await call('/experiments/snapshot', write('POST', snapshotBody, 'same-target'))).status).toBe(409);
+        expect((await scoped(exp, '/consents/UserProvided', write('PUT', { ...grant, expectedConsentVersion: 1 }, 'exp-change'))).status).toBe(403);
+        expect((await scoped(exp, '/experiments/snapshot', write('POST', snapshotBody, 'wrong-direction'))).status).toBe(403);
+        const evalResponse = await scoped(exp, '/replay/run', write('POST', { mode: 'e2e', baselineRunId: baseline.runId, expectedConsentVersion: 1 }, 'exp-eval'));
+        const evaluated = (await evalResponse.json()).data;
+        expect(evalResponse.status).toBe(200);
+        expect(evaluated).toMatchObject({ status: 'completed', realSideEffects: 0, resurrectedEntities: 0,
+          comparison: { snapshot: { authorizedEntities: 2 }, policy: 'evidence-strict-v1', stateHashMatchesBaseline: true,
+            axisDeltas: { userUnderstanding: expect.any(Array), characterGrowth: expect.any(Array), longTermSystem: expect.any(Array) } } });
+        expect((await scoped(exp, '/export/obsidian')).status).toBe(200);
+        expect(existsSync(join(temp.directory, 'dao-exp.sqlite'))).toBe(true);
+        expect(prodBytes()).toEqual(before);
+        const falseRun = (await (await scoped(exp, '/replay/run', write('POST', { mode: 'state', expectedConsentVersion: 1 }, 'exp-non-e2e'))).json()).data;
+        const promotePath = '/experiments/' + snapshot.experimentId + '/promote';
+        const sign = (evaluationRunId: string, version = state.stateVersion, time = Date.now()) => signPromotionApproval(approvalSigner,
+          { scope, experimentId: snapshot.experimentId, evaluationRunId, stateVersion: version, consentVersion: 1 }, 300, time);
+        const valid = { approvalId: sign(evaluated.runId), evaluationRunId: evaluated.runId, expectedStateVersion: state.stateVersion, expectedConsentVersion: 1 };
+        const invalidAttempts = [
+          [{ approvalId: 'not-a-human-approval' }, 403],
+          [{ approvalId: sign(evaluated.runId, state.stateVersion, Date.now() - 400_000) }, 403],
+          [{ evaluationRunId: 'unknown-id' }, 403],
+          [{ evaluationRunId: baseline.runId, approvalId: sign(baseline.runId) }, 403],
+          [{ evaluationRunId: falseRun.runId, approvalId: sign(falseRun.runId) }, 403],
+          [{ expectedStateVersion: state.stateVersion + 1 }, 409],
+          [{ expectedConsentVersion: 0 }, 409],
+        ] as const;
+        for (const [index, [changes, code]] of invalidAttempts.entries()) {
+          expect((await call(promotePath, write('POST', { ...valid, ...changes }, 'blocked-' + index))).status).toBe(code);
+        }
+        const promoted = await call(promotePath, write('POST', valid, 'human-release'));
+        expect(promoted.status).toBe(200);
+        expect((await promoted.json()).data).toMatchObject({ status: 'promoted', experimentId: snapshot.experimentId });
+        expect((await call(promotePath, write('POST', valid, 'human-release'))).status).toBe(200);
+        expect((await call(promotePath, write('POST', valid, 'reuse-approval'))).status).toBe(409);
+        expect((await (await call('/state/snapshot')).json()).data).toEqual(state);
+        const published = (await (await call('/replay/run', write('POST', { mode: 'e2e', expectedConsentVersion: 1 }, 'after-promotion'))).json()).data;
+        expect(published.comparison.policy).toBe('evidence-strict-v1');
+      }, temp.directory);
+      process.stdout.write('M5 experiment acceptance: production SQLite and WAL bytes unchanged before promotion, 7/7 invalid approvals/evaluations rejected\n');
+    } finally { temp.remove(); }
+  });
+
+  it('redacts sensitive descendants, hard-forgotten and revoked data and fences stale experiments', async () => withClient(async ({ call, scoped }) => {
+    const exp: DaoScope = { ...scope, env: 'exp', sessionId: 'exp-forget' };
+    let version = 0;
+    const put = async (sourceId: string, sensitivity: string, allow = true) => {
+      const result = await call('/consents/UserProvided', write('PUT', {
+        ...grant, sourceId, sensitivity, expectedConsentVersion: version, permissions: allow ? grant.permissions : {
+          ...grant.permissions, allowRead: false, allowUpload: false, allowAnalysis: false,
+        },
+      }, 'privacy-grant-' + version));
+      expect(result.status).toBe(200);
+      version++;
+    };
+    const add = async (sourceId: string, sensitivity: string, title: string) => {
+      const result = await call('/data/records', write('POST', { ...record, sourceId, sensitivity, data: { title }, expectedConsentVersion: version }, 'insert-' + title));
+      expect(result.status).toBe(201);
+      return (await result.json()).data.recordId as string;
+    };
+    await put('journal', 'Personal');
+    await add('journal', 'Personal', 'visible-note');
+    const forgotten = await add('journal', 'Personal', 'forgotten-note');
+    await put('sensitive-source', 'HighlySensitive');
+    await add('sensitive-source', 'HighlySensitive', 'sensitive-note');
+    await put('withdrawn-source', 'Personal');
+    await add('withdrawn-source', 'Personal', 'withdrawn-note');
+    const snapshot = await call('/experiments/snapshot', write('POST', {
+      target: { env: exp.env, characterId: exp.characterId, sessionId: exp.sessionId }, expectedConsentVersion: version,
+    }, 'forget-snapshot'));
+    expect(snapshot.status).toBe(201);
+    const experimentId = (await snapshot.json()).data.experimentId;
+    const savedReplay = await scoped(exp, '/replay/run', write('POST', { mode: 'e2e', expectedConsentVersion: version }, 'exp-before-delete'));
+    expect(savedReplay.status).toBe(200);
+    const evaluationRunId = (await savedReplay.json()).data.runId;
+    expect((await call('/governance/forget', write('POST', { action: 'delete_collected_data',
+      target: { kind: 'event', entityId: forgotten }, expectedConsentVersion: version }, 'm5-hard-delete'))).status).toBe(202);
+    expect((await scoped(exp, '/replay/run', write('POST', { mode: 'e2e', expectedConsentVersion: version }, 'exp-before-delete'))).status).toBe(409);
+    expect((await scoped(exp, '/export/obsidian')).status).toBe(409);
+    await put('withdrawn-source', 'Personal', false);
+    const expectedStateVersion = (await (await call('/state/snapshot')).json()).data.stateVersion as number;
+    const approvalId = signPromotionApproval(approvalSigner, {
+      scope, experimentId, evaluationRunId, stateVersion: expectedStateVersion, consentVersion: version,
+    });
+    expect((await call('/experiments/' + experimentId + '/promote', write('POST', {
+      approvalId, evaluationRunId, expectedStateVersion, expectedConsentVersion: version,
+    }, 'reject-stale-evaluation'))).status).toBe(409);
+    const defaults = await (await call('/export/obsidian')).text();
+    expect(defaults).toContain('visible-note');
+    expect(defaults).not.toMatch(/sensitive-note|forgotten-note|withdrawn-note/u);
+    const sensitive = await (await call('/export/obsidian?includeSensitiveRaw=true')).text();
+    expect(sensitive).toContain('sensitive-note');
+    expect(sensitive).not.toMatch(/forgotten-note|withdrawn-note/u);
+    expect((await call('/export/obsidian?includeSensitiveRaw=1')).status).toBe(400);
+    const fresh = (await (await call('/replay/run', write('POST', { mode: 'e2e', expectedConsentVersion: version }, 'fresh-after-forget'))).json()).data;
+    expect(fresh).toMatchObject({ realSideEffects: 0, resurrectedEntities: 0, comparison: { snapshot: { authorizedEntities: 4 } } });
+  }));
+
+  it('uses completed chat and task tapes only as mock artifacts in E2E', async () => {
+    let liveCalls = 0;
+    const model: ModelProvider = { async *reply() { liveCalls++; yield '我听到了。'; } };
+    await withClient(async ({ call }) => {
+      for (const [category, value] of [
+        ['DeviceUsage', { ...grant, sourceId: 'sandbox.notes', collectionMode: 'on_demand', purposes: ['task-execution'] }],
+        ['UserProvided', { ...grant, sourceId: 'sandbox.notes', collectionMode: 'on_demand', purposes: ['task-execution'], expectedConsentVersion: 1 }],
+        ['UserProvided', { ...grant, sourceId: 'dao-chat', collectionMode: 'on_demand', purposes: ['chat-reply'],
+          permissions: { ...grant.permissions, allowCharacterUse: true }, expectedConsentVersion: 2 }],
+      ] as const) expect((await call('/consents/' + category, write('PUT', value, 'mock-consent-' + value.expectedConsentVersion))).status).toBe(200);
+      expect((await call('/tasks', write('POST', { request: { intent: 'app.read', inputs: { section: 'overview' } },
+        expectedConsentVersion: 3 }, 'record-sandbox-effect'))).status).toBe(202);
+      await expect.poll(async () => (await (await call('/tasks?status=COMPLETED')).json()).data.items.length).toBe(1);
+      const chat = await call('/chat/reply', write('POST', { turnType: 'message', message: '你好', expectedConsentVersion: 3 }, 'record-reviewed-output'));
+      expect(await chat.text()).toContain('event: reply_done');
+      const tasks = (await (await call('/tasks')).json()).data.items;
+      const body = { mode: 'e2e', expectedConsentVersion: 3 };
+      const first = (await (await call('/replay/run', write('POST', body, 'mock-tapes'))).json()).data;
+      expect(first).toMatchObject({ realSideEffects: 0, resurrectedEntities: 0, comparison: { reviewedMockReplies: 1, mockedTaskActions: 1 } });
+      expect((await (await call('/replay/run', write('POST', body, 'mock-tapes'))).json()).data).toEqual(first);
+      expect((await (await call('/tasks')).json()).data.items).toEqual(tasks);
+      expect(liveCalls).toBe(1);
+    }, undefined, 60, model);
+  });
+
+  it('rejects physically aliased production and experiment files', async () => {
+    const temporary = temporaryDatabase();
+    const exp = { ...scope, env: 'exp' as const, sessionId: 'alias-exp' };
+    try {
+      await withClient(async ({ call }) => {
+        expect((await call('/health')).status).toBe(200);
+      }, temporary.directory);
+      linkSync(join(temporary.directory, 'dao-prod.sqlite'), join(temporary.directory, 'dao-exp.sqlite'));
+      await withClient(async ({ call }) => {
+        const unavailable = await call('/health');
+        expect(unavailable.status).toBe(503);
+        expect((await unavailable.json()).error.code).toBe('UNAVAILABLE');
+      }, temporary.directory, 60, undefined, exp);
+    } finally { temporary.remove(); }
+  });
 });

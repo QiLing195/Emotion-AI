@@ -14,7 +14,7 @@ const scoped = (body: string) => `
   FOREIGN KEY (${scopeColumns}) REFERENCES scopes (${scopeColumns})
 `;
 
-export const SQLITE_SCHEMA_VERSION = 5;
+export const SQLITE_SCHEMA_VERSION = 6;
 export const BUSY_TIMEOUT = 5000;
 
 export function openDatabase(path: string): DatabaseSync {
@@ -197,6 +197,23 @@ export function openDatabase(path: string): DatabaseSync {
       db.exec(`
         ALTER TABLE scopes ADD COLUMN profile_version INTEGER NOT NULL DEFAULT 0;
         INSERT INTO schema_migrations VALUES (5);
+      `);
+    }
+    if (version < 6) {
+      db.exec(`
+        CREATE TABLE experiment_manifests (${scoped(`
+          experiment_id TEXT NOT NULL, source_scope TEXT NOT NULL, source_key TEXT NOT NULL UNIQUE, body TEXT NOT NULL,
+          PRIMARY KEY (${scopeColumns}), UNIQUE (owner_id, experiment_id), CHECK (env = 'exp')
+        `)});
+        CREATE INDEX experiment_manifests_source ON experiment_manifests (source_scope, experiment_id);
+        CREATE TABLE replay_runs (${scoped(`
+          run_id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (${scopeColumns}, run_id)
+        `)});
+        CREATE TABLE experiment_promotions (${scoped(`
+          experiment_id TEXT NOT NULL, approval_hash TEXT NOT NULL UNIQUE, promoted_at TEXT NOT NULL, body TEXT NOT NULL,
+          PRIMARY KEY (${scopeColumns}, experiment_id), CHECK (env = 'prod')
+        `)});
+        INSERT INTO schema_migrations VALUES (6);
       `);
     }
     db.exec('COMMIT');

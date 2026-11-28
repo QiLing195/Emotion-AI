@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync, SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import { DAO_PROJECTION_VERSION } from '../contracts/dao-v31/index.ts';
@@ -10,7 +10,7 @@ import type {
   CollectionIdentity, ConsentedEntity, DataLayer, HistoryEntry, M1PersistencePort, M1ReadTransaction,
   M1WriteTransaction, MemoryGovernanceEntry, RuntimeNotification, RuntimeRecord, Tombstone,
 } from './m1Types.ts';
-import { conflict, DaoError } from './errors.ts';
+import { conflict, DaoError, denied } from './errors.ts';
 import { sameScope } from './sessionAuth.ts';
 import { openDatabase, scopeColumns, SQLITE_SCHEMA_VERSION } from './sqliteSchema.ts';
 import { grantKey } from './m1Types.ts';
@@ -19,6 +19,7 @@ import type { AppraisalJob, CircuitState, MemoryCandidate, MemoryQuery, TrackMet
 import type { TaskControl, TaskReceipt, TaskTransition } from './taskTypes.ts';
 import { matchesReceipt, TASK_ACCEPTOR, TASK_REVIEWER } from './taskPolicy.ts';
 import type { ChatTurn } from './chatTypes.ts';
+import type { ExperimentRecord, Promotion, ReplayRun } from './m5Types.ts';
 
 const filter = 'owner_id = ? AND env = ? AND character_id = ? AND session_id = ?';
 const scopeValues = (scope: DaoScope) => [scope.ownerId, scope.env, scope.characterId, scope.sessionId] as const;
@@ -261,8 +262,59 @@ class ScopedTransaction implements M1WriteTransaction {
     return this.#oneBody<ChatTurn>(`SELECT body FROM chat_turns WHERE ${filter} AND request_key = ?`, key);
   }
 
+  chatTurnForEntity(id: string) {
+    return this.#oneBody<ChatTurn>(`SELECT body FROM chat_turns WHERE ${filter} AND entity_id = ?`, id);
+  }
+
   profileVersion() {
     return Number(this.#one(`SELECT profile_version FROM scopes WHERE ${filter}`)?.profile_version ?? 0);
+  }
+
+  experiment() {
+    return this.#oneBody<ExperimentRecord>(`SELECT body FROM experiment_manifests WHERE ${filter}`);
+  }
+
+  experimentBySourceKey(sourceKey: string) {
+    const row = this.#statement('SELECT body FROM experiment_manifests WHERE owner_id = ? AND source_key = ?')
+      .get(this.scope.ownerId, sourceKey);
+    return row ? parse<ExperimentRecord>(row.body) : null;
+  }
+
+  hasScopeData() {
+    return Boolean(this.runtime() || this.experiment()
+      || this.#one(`SELECT 1 FROM task_records WHERE ${filter} LIMIT 1`)
+      || this.#one(`SELECT 1 FROM replay_runs WHERE ${filter} LIMIT 1`)
+      || this.#one(`SELECT 1 FROM chat_turns WHERE ${filter} LIMIT 1`));
+  }
+
+  saveExperiment(record: ExperimentRecord) {
+    this.#verify(record.snapshot.scope);
+    if (record.snapshot.sourceScope.env !== 'prod' || record.snapshot.sourceScope.ownerId !== this.scope.ownerId) {
+      throw denied('Experiment source belongs to a different owner or environment');
+    }
+    this.#run(`INSERT INTO experiment_manifests (${scopeColumns}, experiment_id, source_scope, source_key, body)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, record.snapshot.experimentId, JSON.stringify(scopeValues(record.snapshot.sourceScope)),
+    record.sourceKey, JSON.stringify(record));
+    this.#writeStatement(`UPDATE scopes SET consent_version = ? WHERE ${filter}`)
+      .run(record.sourceConsentVersion, ...this.#keys);
+  }
+
+  replayRun(id: string) {
+    return this.#oneBody<ReplayRun>(`SELECT body FROM replay_runs WHERE ${filter} AND run_id = ?`, id);
+  }
+
+  saveReplayRun(run: ReplayRun) {
+    this.#run(`INSERT INTO replay_runs (${scopeColumns}, run_id, body) VALUES (?, ?, ?, ?, ?, ?)`, run.result.runId, JSON.stringify(run));
+  }
+
+  promotions() {
+    return this.#bodies<Promotion>(`SELECT body FROM experiment_promotions WHERE ${filter} ORDER BY rowid DESC`);
+  }
+
+  savePromotion(record: Promotion) {
+    this.#verify(record.snapshot.sourceScope);
+    this.#run(`INSERT INTO experiment_promotions (${scopeColumns}, experiment_id, approval_hash, promoted_at, body)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, record.snapshot.experimentId, record.approvalHash, record.promotedAt, JSON.stringify(record));
   }
 
   bumpProfileVersion(minimum = 0) {
@@ -584,12 +636,21 @@ export class SqliteDaoStore implements M1PersistencePort {
     if (this.#closed) throw new Error('DAO persistence is closed');
     const existing = this.#connections.get(env);
     if (existing) return existing;
-    const db = openDatabase(this.#path(env));
+    const path = this.#path(env);
+    const other = this.#path(env === 'prod' ? 'exp' : 'prod');
+    if (existsSync(path) && existsSync(other)) {
+      const left = statSync(path, { bigint: true });
+      const right = statSync(other, { bigint: true });
+      if (realpathSync(path) === realpathSync(other) || (left.ino !== 0n && left.ino === right.ino && left.dev === right.dev)) {
+        throw new DaoError(503, 'UNAVAILABLE', 'Production and experiments require distinct SQLite files');
+      }
+    }
+    const db = openDatabase(path);
     this.#connections.set(env, db);
     return db;
   }
 
-  #access<T>(scope: DaoScope, write: boolean, operation: (tx: ScopedTransaction) => Promise<T> | T): Promise<T> {
+  #access<T>(scope: DaoScope, write: boolean, operation: (tx: ScopedTransaction) => Promise<T> | T, experimentWrite = false): Promise<T> {
     return serial(this.#path(scope.env), async () => {
       const db = this.#connection(scope.env);
       db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
@@ -597,6 +658,7 @@ export class SqliteDaoStore implements M1PersistencePort {
       try {
         if (write) db.prepare(`INSERT INTO scopes (${scopeColumns}) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`)
           .run(...scopeValues(scope));
+        if (write && scope.env === 'exp' && !experimentWrite && tx.experiment()) throw denied('Managed experiment snapshots are read-only');
         const result = await operation(tx);
         db.exec('COMMIT');
         return result;
@@ -615,6 +677,21 @@ export class SqliteDaoStore implements M1PersistencePort {
 
   write<T>(scope: DaoScope, operation: (tx: M1WriteTransaction) => Promise<T> | T) {
     return this.#access(scope, true, operation);
+  }
+
+  writeExperiment<T>(scope: DaoScope, operation: (tx: M1WriteTransaction) => Promise<T> | T) {
+    if (scope.env !== 'exp') throw denied('Experiment storage is limited to the experiment database');
+    return this.#access(scope, true, operation, true);
+  }
+
+  experimentForSource(scope: DaoScope, id: string) {
+    const path = this.#path('exp');
+    if (scope.env !== 'prod' || !existsSync(path)) return Promise.resolve(null);
+    return serial(path, () => {
+      const row = this.#connection('exp').prepare('SELECT body FROM experiment_manifests WHERE source_scope = ? AND experiment_id = ?')
+        .get(JSON.stringify(scopeValues(scope)), id);
+      return row ? parse<ExperimentRecord>(row.body) : null;
+    });
   }
 
   health(env: DaoEnv) {

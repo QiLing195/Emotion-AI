@@ -14,7 +14,9 @@ M2b 启用任务提交、列表、审批、取消和责任账本查询，实时�
 
 M3 上线治理、心理分析和对话流。 [M3 验收](V3.1-M3.md)
 
-M4 上线用户画像读取和审阅，共已启用 22 个 REST/SSE 操作。SQLite 健康检查的 `schemaVersion` 为 `5`，HTTP 契约保持 `3.1.0`。 [M4 验收](V3.1-M4.md)
+M4 上线用户画像读取和审阅。 [M4 验收](V3.1-M4.md)
+
+M5 上线 Replay、实验快照、人工晋升和 Obsidian 导出。冻结的 26 个 REST/SSE 操作均已启用。SQLite 健康检查的 `schemaVersion` 为 `6`，HTTP 契约保持 `3.1.0`。 [M5 验收](V3.1-M5.md)
 
 在项目根目录打开 PowerShell，使用 Node 22.20 或该大版本的更新补丁。设置会话签名密钥与本地所有者，再签发 15 分钟的限定作用域令牌并启动开发服务。
 
@@ -112,6 +114,29 @@ const health = await fetch('/api/dao/health', { headers }).then((response) => re
 向 `POST /api/dao/user-profile/{itemId}/review` 提交 `action: "confirm" | "correct" | "reject"`、最新的 `expectedConsentVersion` 和新的幂等键。纠正须提供 `correction`。未知条目可提供明确纠正或拒绝。纠正或拒绝时用返回的 `item` 替换旧条目，并按 `invalidated` 移除失效的假设、画像和建议上下文。可在保留证据的溯源图中查看 R16 `invalidated` 记录及其请求 ID。若原条目变更或超时，刷新画像再继续。
 
 Advisory 需要来源另行授予 `role-advisory` 用途及角色使用权限。Strategy Layer 只消费 `UserProvided` 来源下 `Public` 或 `Personal` 的已审核 U2 表达偏好，将允许的短语映射为简洁或分步骤提示。用户当前明确要求的格式优先。失效的提示会中止在途回复，依赖旧提示的回复重放返回 404。角色人格、关系与情绪由各自的状态投影维护，角色自有观察可以在快照和溯源中检查。
+
+## M5 Replay、实验与 Obsidian 联调
+
+| 操作 | 使用方式 |
+|---|---|
+| `POST /api/dao/replay/run` | 提交 `mode: "state" \| "appraisal" \| "e2e"` 和当前 `expectedConsentVersion`。可选 `throughSequence`、`projectionVersion: "1.0.0"`、`baselineRunId`。 |
+| `POST /api/dao/experiments/snapshot` | 使用生产令牌，提交 `target: {env: "exp", characterId, sessionId}` 和当前授权版本，可选 `throughSequence`。目标是同一所有者的空白实验作用域。 |
+| `POST /api/dao/experiments/{expId}/promote` | 使用来源生产令牌，提交 `approvalId`、`evaluationRunId`、`expectedStateVersion` 和 `expectedConsentVersion`。 |
+| `GET /api/dao/export/obsidian` | 默认返回脱敏 Markdown 分区。明确指定 `includeSensitiveRaw=true` 可加入当前仍授权的高敏原始记录。 |
+
+`state` 校验选定前缀内每次提交的规范投影哈希。 `appraisal` 对已录制的 C 轨结构化输入运行同一后处理，返回结果指纹和可选基线差异。缺少已授权的模型记录时返回 `inconclusive`。 `e2e` 返回治理筛选后的快照对照，及独立的 `evaluation.userUnderstanding`、`evaluation.characterGrowth` 和 `evaluation.longTermSystem`。无样本的指标返回 `"unknown"`。同一作用域的已完成同模式报告可作基线。托管实验也可选择其来源生产作用域的基线。所有模式使用录制材料和本地模拟结果，响应的 `realSideEffects` 和 `resurrectedEntities` 均为 0。
+
+托管实验的过滤清单、投影指纹和评估保存在独立 `dao-exp.sqlite`。实验回放只读访问冻结事件前缀，按当前生产权限重新核验。实验库中没有生产原文或生产授权的副本，普通数据写入会返回 403。实验令牌匹配快照的目标角色和会话，回放提交快照承接的授权版本。生产撤权、删除或快照依赖变化后，旧实验回放、导出和晋升会返回 409，需要新建实验。
+
+人工审批使用独立于会话密钥的服务端 `DAO_PROMOTION_SECRET`。操作者核对同一快照的完整 E2E 结果、当前生产状态版本和授权版本后，可在持有密钥的本机签发短期审批。
+
+```powershell
+node src/dao-v31/promotionApproval.ts <characterId> <sessionId> <expId> <evaluationRunId> <stateVersion> <consentVersion> 300
+```
+
+命令使用 `DAO_OWNER_ID`。返回值是本次审批的 `approvalId`，仅在晋升请求中使用。成功晋升登记获批的回放评估配置，后续生产回放使用该配置。生产角色状态、画像、记忆和原始记录保持原样。
+
+Obsidian 响应的 `sections` 固定为 `00-Inbox`、`01-Raw`、`02-Observation`、`03-Cognitive`、`04-Memory`、`05-Character`、`06-Experiment`。客户端可按分区名和服务器给出的 `filename` 保存 Markdown。默认排除高敏数据及其派生项。遗忘、撤权与有效期约束同时适用于默认和显式高敏导出。托管实验只导出可用的过滤清单摘要。
 
 ## 鉴权与通用行为
 

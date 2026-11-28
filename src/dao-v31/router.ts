@@ -30,6 +30,9 @@ import { PsychologicalAnalyst } from './psychology.ts';
 import { MemoryGovernance, ownerMemoryNote } from './memoryGovernance.ts';
 import { UserUnderstanding, ownerProfileNote } from './userUnderstanding.ts';
 import { StrategyLayer } from './strategyLayer.ts';
+import { ReplayEngine } from './replay.ts';
+import { Experiments } from './experiments.ts';
+import { ObsidianExport } from './obsidianExport.ts';
 
 export interface DaoRouterOptions {
   readonly secret: string;
@@ -41,6 +44,7 @@ export interface DaoRouterOptions {
   readonly autoRunTasks?: boolean;
   readonly taskPollMs?: number;
   readonly modelProvider?: ModelProvider;
+  readonly promotionSecret?: string;
 }
 
 export type RouteContext = {
@@ -87,6 +91,9 @@ export function createDaoRouter(options: DaoRouterOptions) {
   const psychology = new PsychologicalAnalyst(store, hub, consent, now,
     (tx, candidate, use, version) => understanding.addHypothesis(tx, candidate, use, version));
   const memory = new MemoryGovernance(store, hub, consent, now);
+  const replay = new ReplayEngine(store, hub, consent, now);
+  const experiments = new Experiments(store, replay, options.promotionSecret === options.secret ? undefined : options.promotionSecret, now);
+  const obsidian = new ObsidianExport(store, hub, understanding, replay, now);
   const chat = new ChatService(store, consent, coordinator, psychology, options.modelProvider ?? new DeepSeekModelProvider(fetch, now), hub, strategy, now);
   const views = new DaoViews(store, hub, (tx, task) => gateway.publicView(tx, task),
     (tx, id, visible) => psychology.view(tx, id, visible), (tx) => understanding.view(tx));
@@ -210,6 +217,37 @@ export function createDaoRouter(options: DaoRouterOptions) {
     const body = bodyFor('restoreBackup', req.body);
     const restored = await backups.restore(context(req).scope, body, writeKey(req, 'restoreBackup', '/backup/restore', body));
     await success(req, res, 200, restored);
+  });
+
+  router.post('/replay/run', async (req, res) => {
+    const { scope } = context(req);
+    const body = bodyFor('runReplay', req.body);
+    const value = await replay.run(scope, body, writeKey(req, 'runReplay', '/replay/run', body));
+    await success(req, res, 200, value, body.expectedConsentVersion);
+  });
+
+  router.post('/experiments/snapshot', async (req, res) => {
+    const { scope } = context(req);
+    const body = bodyFor('createExperimentSnapshot', req.body);
+    const value = await experiments.create(scope, body, writeKey(req, 'createExperimentSnapshot', '/experiments/snapshot', body));
+    await success(req, res, 201, value, body.expectedConsentVersion);
+  });
+
+  router.post('/experiments/:expId/promote', async (req, res) => {
+    const { scope } = context(req);
+    const { expId } = paramsFor('promoteExperiment', req.params);
+    const body = bodyFor('promoteExperiment', req.body);
+    const value = await experiments.promote(scope, expId, body,
+      writeKey(req, 'promoteExperiment', '/experiments/' + expId + '/promote', body));
+    await success(req, res, 200, value, body.expectedConsentVersion);
+  });
+
+  router.get('/export/obsidian', async (req, res) => {
+    const raw = req.query.includeSensitiveRaw;
+    const query = { ...req.query, ...(raw === 'true' || raw === 'false' ? { includeSensitiveRaw: raw === 'true' } : {}) };
+    const { includeSensitiveRaw = false } = queryFor('exportObsidian', query);
+    const { data, version } = await obsidian.export(context(req).scope, includeSensitiveRaw);
+    await success(req, res, 200, data, version);
   });
 
   router.post('/governance/forget', async (req, res) => {
@@ -355,6 +393,7 @@ export function daoMount(env: NodeJS.ProcessEnv) {
     try {
       return createDaoRouter({
         secret: env.DAO_SESSION_SECRET, ownerId: env.DAO_OWNER_ID,
+        promotionSecret: env.DAO_PROMOTION_SECRET,
         directory: privateDatabaseDirectory(env.DAO_DB_DIR || join(homedir(), '.emotion-ai', 'dao')),
       }).router;
     } catch {

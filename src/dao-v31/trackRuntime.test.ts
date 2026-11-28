@@ -75,6 +75,9 @@ describe('M2a runtime, replay and track acceptance', () => {
       try {
         // The fixture contains only M1 domain writes. Remove M2a schema objects to reopen it as v1.
         disk.exec(`
+          DROP TABLE experiment_promotions;
+          DROP TABLE replay_runs;
+          DROP TABLE experiment_manifests;
           DROP TABLE chat_turns;
           DROP TABLE collection_fences;
           DROP TABLE character_use_blocks;
@@ -88,12 +91,12 @@ describe('M2a runtime, replay and track acceptance', () => {
           DROP TABLE memory_terms;
           ALTER TABLE scopes DROP COLUMN memory_version;
           ALTER TABLE scopes DROP COLUMN profile_version;
-          DELETE FROM schema_migrations WHERE version IN (2, 3, 4, 5);
+          DELETE FROM schema_migrations WHERE version IN (2, 3, 4, 5, 6);
         `);
       } finally { disk.close(); }
       const reopened = createDaoRouter({ secret, ownerId: scope.ownerId, directory: fixture.temp.directory, now: fixture.now });
       try {
-        expect((await reopened.store.health('prod')).schemaVersion).toBe(5);
+        expect((await reopened.store.health('prod')).schemaVersion).toBe(6);
         expect(await new StateCoordinator(reopened.store).replay(scope)).toEqual(old);
         await expect.poll(async () => {
           const result = await reopened.runtime.retrieval.quick(scope, { text: '', tags: ['PRIOR'] }, 1000);
