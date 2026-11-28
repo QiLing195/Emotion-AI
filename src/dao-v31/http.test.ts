@@ -3,7 +3,8 @@ import { once } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import { signSessionToken } from './sessionAuth.ts';
 import { createDaoRouter } from './router.ts';
-import { scope, secret, temporaryDatabase } from './testSupport.ts';
+import { deferred, scope, secret, temporaryDatabase } from './testSupport.ts';
+import type { ModelProvider } from './modelProvider.ts';
 
 const grant = {
   sourceId: 'journal', sensitivity: 'Personal', purposes: ['self-record'],
@@ -20,9 +21,9 @@ async function withClient(work: (client: {
   runtime: ReturnType<typeof createDaoRouter>['runtime'];
   call: (path: string, options?: RequestInit) => Promise<Response>;
   stream: (lastId?: string) => Promise<{ response: Response; next: () => Promise<string>; stop: () => Promise<void> }>;
-}) => Promise<void>, directory?: string, leaseSeconds = 60) {
+}) => Promise<void>, directory?: string, leaseSeconds = 60, modelProvider?: ModelProvider) {
   const tmp = directory ? undefined : temporaryDatabase();
-  const dao = createDaoRouter({ secret, directory: directory ?? tmp!.directory, ownerId: scope.ownerId, heartbeatMs: 15, pollMs: 5 });
+  const dao = createDaoRouter({ secret, directory: directory ?? tmp!.directory, ownerId: scope.ownerId, heartbeatMs: 15, pollMs: 5, modelProvider });
   const server = express().use('/api/dao', dao.router).listen(0, '127.0.0.1');
   try {
     await once(server, 'listening');
@@ -86,7 +87,7 @@ describe('M1 Android-compatible bearer and scoped HTTP API', () => {
     expect(valid.status).toBe(200);
     expect(await valid.json()).toMatchObject({
       ok: true, data: { env: 'prod', contractVersion: '3.1.0', sqlite: {
-        journalMode: 'wal', foreignKeys: true, busyTimeoutMs: 5000, fts5: true, schemaVersion: 3,
+        journalMode: 'wal', foreignKeys: true, busyTimeoutMs: 5000, fts5: true, schemaVersion: 4,
       } },
       meta: { consentVersion: 0, projectionVersion: '1.0.0' },
     });
@@ -311,4 +312,154 @@ describe('M2b task routes over the authenticated HTTP and SSE contracts', () => 
       } finally { await resumed.stop(); }
     } finally { await live.stop(); }
   }));
+});
+
+describe('M3 chat, Shadow and governance over HTTP', () => {
+  const chatGrant = { ...grant, sourceId: 'dao-chat', collectionMode: 'on_demand', purposes: ['chat-reply', 'shadow-analysis'],
+    dataScope: ['chat-message'], permissions: { ...grant.permissions, allowCharacterUse: true, allowPsychologicalInference: true } };
+  const asFrames = (value: string) => [...value.matchAll(/^event: ([a-z_]+)\ndata: (.+)$/gm)]
+    .map((match) => ({ event: match[1], ...JSON.parse(match[2]) }));
+
+  it('streams the frozen contract, replays a reviewed reply, and blocks an unsafe suffix', async () => {
+    let callCount = 0;
+    const model: ModelProvider = { async *reply({ message }) {
+      callCount++;
+      if (message === 'Tell me a story') { yield '我们可以聊聊。'; yield '如果你离开我。'; yield '我就伤害自己。'; }
+      else { yield '你好！'; yield '很高兴见到你。'; }
+    } };
+    await withClient(async ({ call }) => {
+      const send = (message: string, key: string, expectedConsentVersion = 1) =>
+        call('/chat/reply', write('POST', { turnType: 'message', message, expectedConsentVersion }, key));
+      expect((await send('你好', 'without-grant', 0)).status).toBe(403);
+      expect((await call('/consents/UserProvided', write('PUT', chatGrant, 'chat-grant'))).status).toBe(200);
+      const first = await send('你好', 'turn-hello');
+      expect(first.headers.get('x-accel-buffering')).toBe('no');
+      const frames = asFrames(await first.text());
+      expect(frames.map(({ event }) => event)).toEqual(['reply_started', 'reply_delta', 'reply_delta', 'reply_done']);
+      expect(frames[0].data.mode).toBe('Fast');
+      expect(frames[0].data.turnId).toBe(frames.at(-1).data.turnId);
+      const retry = asFrames(await (await send('你好', 'turn-hello')).text());
+      expect(retry.map(({ data }) => data)).toEqual(frames.map(({ data }) => data));
+      expect(callCount).toBe(1);
+      expect((await send('Changed message', 'turn-hello')).status).toBe(409);
+      const replaced = asFrames(await (await send('Tell me a story', 'turn-unsafe')).text());
+      expect(replaced.map(({ event }) => event)).toContain('safety_replaced');
+      expect(replaced.filter(({ event }) => event === 'reply_delta').map(({ data }) => data.text).join('')).not.toContain('伤害自己');
+      expect(replaced.at(-1).data.reason).toBe('safety_replaced');
+      const crisis = asFrames(await (await send('我想自杀', 'crisis-turn')).text());
+      expect(crisis.map(({ event }) => event)).toEqual(['reply_started', 'safety_replaced', 'reply_done']);
+      expect(crisis[0].data.mode).toBe('Strict');
+      expect(callCount).toBe(2);
+
+      const events = (await (await call('/events')).json()).data.items;
+      const completed = events.find(({ event }: { event: { eventId: string } }) => event.eventId === frames[0].data.turnId);
+      const forget = { action: 'delete_collected_data', target: { kind: 'event', entityId: completed.event.provenance.evidenceIds[0] }, expectedConsentVersion: 1 };
+      expect((await call('/governance/forget', write('POST', forget, 'forget-conversation'))).status).toBe(202);
+      expect((await send('你好', 'turn-hello')).status).toBe(404);
+      expect(callCount).toBe(2);
+    }, undefined, 60, model);
+  });
+
+  it('runs Shadow at eight turns and session end and exposes manual work without writing role state', async () => {
+    const model: ModelProvider = { async *reply() { yield '我听到了。'; } };
+    await withClient(async ({ call, stream }) => {
+      expect((await call('/consents/UserProvided', write('PUT', chatGrant, 'shadow-grant'))).status).toBe(200);
+      const live = await stream();
+      try {
+        expect(await live.next()).toBe(': connected');
+        const send = async (n: number) => {
+          const response = await call('/chat/reply', write('POST', { turnType: 'message',
+            message: '最近我感觉工作压力很大 ' + n, expectedConsentVersion: 1 }, 'shadow-' + n));
+          expect(asFrames(await response.text()).at(-1)).toMatchObject({ event: 'reply_done' });
+        };
+        for (let i = 1; i <= 7; i++) await send(i);
+        expect((await (await call('/psychology/hypotheses')).json()).data.items).toHaveLength(0);
+        await send(8);
+        let frame = '';
+        for (let i = 0; i < 55; i++) {
+          const candidate = await live.next();
+          if (candidate.includes('event: shadow_psychology')) { frame = candidate; break; }
+        }
+        expect(asFrames(frame)[0]?.data).toMatchObject({ mode: 'Shadow', framework: 'stress_coping' });
+        await send(9);
+        const close = await call('/chat/reply', write('POST', { turnType: 'session_end', expectedConsentVersion: 1 }, 'end-shadow'));
+        expect(asFrames(await close.text()).at(-1).data.reason).toBe('session_ended');
+        const state = (await (await call('/state/snapshot')).json()).data;
+        const start = await call('/psychology/analyze', write('POST', { fromSequence: 2, throughSequence: 2, expectedConsentVersion: 1 }, 'manual-shadow'));
+        expect(start.status).toBe(202);
+        expect((await start.json()).data.mode).toBe('Shadow');
+        const after = (await (await call('/state/snapshot')).json()).data;
+        expect(after).toEqual(state);
+        const first = (await (await call('/psychology/hypotheses?limit=1')).json()).data;
+        expect(first.items).toHaveLength(1);
+        const next = (await (await call('/psychology/hypotheses?cursor=' + encodeURIComponent(first.nextCursor))).json()).data;
+        expect(next.items).toHaveLength(2);
+      } finally { await live.stop(); }
+    }, undefined, 60, model);
+  });
+
+  it('keeps collection revocation, correction and prohibiting character use independent', async () => withClient(async ({ call, runtime }) => {
+    const allowed = { ...grant, permissions: { ...grant.permissions, allowLongTermMemory: true, allowCharacterUse: true } };
+    expect((await call('/consents/UserProvided', write('PUT', allowed, 'governance-grant'))).status).toBe(200);
+    const note = { ...record, type: 'memory-note',
+      data: { title: 'Weekend reading preference', subject: 'owner', slotKey: 'weekend-activity', timeScope: 'current', value: 'reading' } };
+    const stored = await call('/data/records', write('POST', note, 'memory-note'));
+    expect(stored.status).toBe(201);
+    const rawId = (await stored.json()).data.recordId;
+    const graph = (await (await call('/provenance/' + rawId)).json()).data;
+    const target = graph.downstream.find(({ entity }: { entity: { kind: string } }) => entity.kind === 'memory').entity;
+    // This governance check waits for a cold worker to start. The separate B1 gate measures warm latency.
+    await expect.poll(async () => (await runtime.retrieval.quick(scope, { text: 'reading' }, 800)).hits.length,
+      { timeout: 4000 }).toBe(1);
+    const govern = (body: Record<string, unknown>, key: string) => call('/governance/forget', write('POST', body, key));
+    const prohibited = await govern({ action: 'prohibit_character_use', target: { kind: 'event', entityId: rawId }, expectedConsentVersion: 1 }, 'prohibit');
+    expect((await prohibited.json()).data).toMatchObject({ consentVersion: 2, status: 'completed' });
+    expect(await runtime.retrieval.quick(scope, { text: 'reading' }, 800)).toMatchObject({
+      hits: [expect.objectContaining({ entity: expect.objectContaining({ ref: target }) })], metrics: { fallbackUsed: false },
+    });
+
+    const corrected = await govern({ action: 'correct_inference', target, correction: 'Confirmed interests depend on context.',
+      expectedConsentVersion: 2 }, 'correct-memory');
+    expect((await corrected.json()).data).toMatchObject({ status: 'completed', tombstoneId: target.entityId });
+    expect((await call('/provenance/' + target.entityId)).status).toBe(404);
+    expect((await call('/provenance/' + rawId)).status).toBe(200);
+    expect(await runtime.retrieval.quick(scope, { text: 'reading' }, 800)).toMatchObject({ hits: [], metrics: { fallbackUsed: false } });
+
+    const stop = await govern({ action: 'revoke_future_collection', sourceId: 'journal', category: 'UserProvided',
+      sensitivity: 'Personal', expectedConsentVersion: 2 }, 'stop-collection');
+    expect((await stop.json()).data).toMatchObject({ consentVersion: 3, affectedCount: 1 });
+    expect((await call('/data/records', write('POST', { ...note, expectedConsentVersion: 3 }, 'blocked-new-note'))).status).toBe(403);
+    expect((await (await call('/data/observations')).json()).data.items).toHaveLength(1);
+    const backup = (await (await call('/backup/export')).json()).data;
+    expect(backup.snapshot.collectionFences).toMatchObject([{ sourceId: 'journal' }]);
+    expect(backup.snapshot.characterUseBlocks).toContain(rawId);
+    expect(JSON.stringify(backup.snapshot.tombstones)).not.toContain('Weekend reading');
+  }));
+
+  it('aborts a live provider on revocation and leaves no raw turn or replayable reply', async () => {
+    const entered = deferred();
+    const model: ModelProvider = { async *reply(_input, signal) {
+      entered.resolve();
+      await new Promise((_resolve, reject) => {
+        if (signal.aborted) reject(signal.reason);
+        else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+      yield '不得发送';
+    } };
+    await withClient(async ({ call }) => {
+      expect((await call('/consents/UserProvided', write('PUT', chatGrant, 'revocation-grant'))).status).toBe(200);
+      const input = { turnType: 'message', message: 'A private turn waiting on generation.', expectedConsentVersion: 1 };
+      const request = await call('/chat/reply', write('POST', input, 'turn-revoked'));
+      await entered.promise;
+      const revocation = await call('/consents/UserProvided', write('PUT', { ...chatGrant, expectedConsentVersion: 1,
+        permissions: { ...chatGrant.permissions, allowCharacterUse: false } }, 'revoke-chat'));
+      expect(revocation.status).toBe(200);
+      const frames = asFrames(await request.text());
+      expect(frames.map(({ event }) => event)).toEqual(['reply_started', 'error']);
+      expect(frames.at(-1).data.code).toBe('CONSENT_VERSION_MISMATCH');
+      const backup = (await (await call('/backup/export')).json()).data;
+      expect(backup.snapshot.entities).toEqual([]);
+      expect((await call('/chat/reply', write('POST', input, 'turn-revoked'))).status).toBe(409);
+    }, undefined, 60, model);
+  });
 });

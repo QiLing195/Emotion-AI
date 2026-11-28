@@ -3,7 +3,10 @@ import type {
   CollectionMode, CommitRecord, DaoRequestBody, DaoResponseData, DaoScope, DataCategory, DataConsent,
   EntityRef, JsonObject, ProvenanceRecord, SensitivityLevel, SystemEvent,
 } from '../contracts/dao-v31/index.ts';
-import type { BackupBundle, ConsentedEntity, DataLayer, DataUse, HistoryEntry, M1PersistencePort, M1WriteTransaction, ScopeArchive, Tombstone } from './m1Types.ts';
+import type {
+  BackupBundle, CollectionIdentity, ConsentedEntity, DataLayer, DataUse, HistoryEntry, M1PersistencePort,
+  M1WriteTransaction, MemoryGovernanceEntry, ScopeArchive, Tombstone,
+} from './m1Types.ts';
 import { ConsentManager } from './consentManager.ts';
 import { layerKinds, visibleEntities } from './dataHub.ts';
 import { StateCoordinator, replayEntry, restoreHistory, staleConsent } from './stateCoordinator.ts';
@@ -16,6 +19,7 @@ import type { IdempotencyKey } from './idempotency.ts';
 import { validateSchema } from './validation.ts';
 import { appraisalInput } from './appraisal.ts';
 import type { AppraisalInput } from './appraisal.ts';
+import { isChatMessage } from './chatTypes.ts';
 
 const BACKUP_VERSION = '1.0.0';
 const MAX_BACKUP_BYTES = 7 * 1024 * 1024;
@@ -25,6 +29,8 @@ type Archive = ScopeArchive & {
   readonly stateVersion: number;
   readonly consentVersion: number;
   readonly consentAudit: readonly DataConsent[];
+  readonly characterUseBlocks: readonly string[];
+  readonly collectionFences: readonly CollectionIdentity[];
 };
 
 function isRecord(value: unknown): value is JsonObject {
@@ -87,13 +93,27 @@ function entityFrom(value: unknown): ConsentedEntity {
   }
   if (layer === 'raw_event') {
     const raw = row(data.body, ['type', 'data']);
-    if (!isIdentifier(raw.type) || !isRecord(raw.data) || use.collectionMode !== 'manual'
+    const chat = isChatMessage({ layer, use, body: raw });
+    if (!isIdentifier(raw.type) || !isRecord(raw.data) || (!chat && use.collectionMode !== 'manual')
         || use.dataScope?.length !== 1 || use.dataScope[0] !== raw.type) throw invalid('Invalid backup raw data');
   }
   if (layer === 'observation' && (typeof data.body.summary !== 'string' || !data.body.summary.length || data.body.summary.length > 16000)) {
     throw invalid('Invalid backup observation');
   }
   return { ref, layer, use, body: data.body, occurredAt: time(data.occurredAt), sequence: counter(data.sequence, 1) };
+}
+
+function memoryMetadata(entity: ConsentedEntity): MemoryGovernanceEntry | undefined {
+  if (entity.layer !== 'memory' || entity.body.governed !== true) return;
+  const meta = row(entity.body.governance, ['record', 'interpretation', 'slot', 'valueHash', 'status', 'supersedes', 'disputed']);
+  const record = validateSchema<EntityRef>('EntityRef', meta.record);
+  const interpretation = validateSchema<EntityRef>('EntityRef', meta.interpretation);
+  const supersedes = list(meta.supersedes);
+  const disputed = list(meta.disputed);
+  if (record.kind !== 'memory' || record.entityId !== entity.ref.entityId || interpretation.kind !== 'pattern'
+    || typeof meta.slot !== 'string' || !meta.slot.length || meta.slot.length > 1024 || meta.status !== 'verified'
+    || !supersedes.every(isIdentifier) || !disputed.every(isIdentifier)) throw invalid('Invalid governed memory in backup');
+  return { record, interpretation, slot: meta.slot, valueHash: hashField(meta.valueHash), status: 'verified', supersedes, disputed };
 }
 
 function changeShape(event: SystemEvent) {
@@ -128,7 +148,8 @@ function assertUnique(items: readonly string[]) {
 }
 
 function readArchive(snapshot: JsonObject, scope: DaoScope): Archive {
-  const data = row(snapshot, ['stateHash', 'stateVersion', 'consentVersion', 'consentAudit', 'history', 'entities', 'lineage', 'tombstones']);
+  const data = row(snapshot, ['stateHash', 'stateVersion', 'consentVersion', 'consentAudit', 'history', 'entities', 'lineage', 'tombstones'],
+    ['characterUseBlocks', 'collectionFences']);
   const stateVersion = counter(data.stateVersion);
   const stateHash = hashField(data.stateHash);
   const consentVersion = counter(data.consentVersion);
@@ -162,6 +183,16 @@ function readArchive(snapshot: JsonObject, scope: DaoScope): Archive {
   });
   assertUnique([...entities, ...tombstones].map((item) => item.ref.entityId));
   const byId = new Map(entities.map((item) => [item.ref.entityId, item]));
+  const characterUseBlocks = list(data.characterUseBlocks ?? []).map((id) => {
+    if (!isIdentifier(id) || !byId.has(id)) throw invalid('Invalid backup character-use fence');
+    return id;
+  });
+  const collectionFences = list(data.collectionFences ?? []).map((item): CollectionIdentity => {
+    const fence = row(item, ['sourceId', 'category', 'sensitivity']);
+    if (!isIdentifier(fence.sourceId)) throw invalid('Invalid backup collection fence');
+    return { sourceId: fence.sourceId, category: validateSchema<DataCategory>('DataCategory', fence.category),
+      sensitivity: validateSchema<SensitivityLevel>('SensitivityLevel', fence.sensitivity) };
+  });
   if (entities.some((item) => item.sequence > replay.state.sequence)) throw invalid('Backup entity sequence is unavailable');
   const lineage = list(data.lineage).map((item) => {
     const proof = validateSchema<ProvenanceRecord>('ProvenanceRecord', item);
@@ -183,13 +214,20 @@ function readArchive(snapshot: JsonObject, scope: DaoScope): Archive {
       && proof.upstream.every((ref) => order.indexOf(byId.get(ref.entityId)!.layer) < order.indexOf(entity.layer));
   }).map((proof) => proof.entity.entityId));
   if (origins.size !== entities.length) throw invalid('Backup entities lack their primary provenance');
+  for (const entity of entities) {
+    const memory = memoryMetadata(entity);
+    if (memory && !lineage.some(({ entity: ref, upstream }) => ref.entityId === entity.ref.entityId
+      && upstream.some((ref) => ref.kind === 'pattern' && ref.entityId === memory.interpretation.entityId))) {
+      throw invalid('Governed memory is missing its retained interpretation');
+    }
+  }
   const consentAudit = list(data.consentAudit).map((item) => {
     const audit = validateSchema<DataConsent>('DataConsent', item);
     assertScope(audit.scope);
     if (audit.consentVersion > consentVersion) throw invalid('Backup consent audit is inconsistent');
     return audit;
   });
-  return { stateVersion, stateHash, consentVersion, consentAudit, history, entities, lineage, tombstones };
+  return { stateVersion, stateHash, consentVersion, consentAudit, history, entities, lineage, tombstones, collectionFences, characterUseBlocks };
 }
 
 function unsigned(backup: BackupBundle) {
@@ -223,6 +261,8 @@ export class BackupService {
         entities: entities.filter((entity) => visible.has(entity.ref.entityId)),
         lineage: lineage.filter((proof) => visible.has(proof.entity.entityId)),
         tombstones: tx.tombstones(),
+        collectionFences: tx.collectionFences(),
+        characterUseBlocks: tx.characterUseBlocks().filter((id) => visible.has(id)),
       };
       const content = {
         formatVersion: BACKUP_VERSION, scope, createdAt: new Date(now).toISOString(), snapshot: jsonValue(snapshot) as JsonObject,
@@ -272,7 +312,7 @@ export class BackupService {
               || !history.every(({ event }) => event.eventType === 'ConsentUpdated' || event.eventType === 'ConsentRevoked')) {
             throw conflict('Backup would overwrite a different active history');
           }
-          const rawCount = archive.entities.filter((item) => item.layer === 'raw_event').length;
+          const rawCount = archive.entities.filter((item) => item.layer === 'raw_event' && !isChatMessage(item)).length;
           const restored = await this.#coordinator.apply(tx, {
             eventId: randomUUID(), eventType: 'BackupRestored', source: 'backup-service',
             occurredAt: new Date(now).toISOString(), baseVersion: current.state.stateVersion, consentVersion: expectedConsentVersion,
@@ -293,7 +333,11 @@ export class BackupService {
       const current = tx.entity(entity.ref.entityId);
       const next = { ...entity, sequence: rebaseTo ?? entity.sequence };
       if (current && !exactEqual(current, next)) throw conflict('Backup would change an existing entity');
-      if (!current) tx.insertEntity(next);
+      if (!current) {
+        tx.insertEntity(next);
+        const memory = memoryMetadata(entity);
+        if (memory) tx.saveGovernedMemory(memory);
+      }
     }
     const proofs = new Map(tx.lineage().map((proof) => [proof.recordId, proof]));
     for (const proof of archive.lineage) {
@@ -301,5 +345,7 @@ export class BackupService {
       if (prior && !exactEqual(prior, proof)) throw conflict('Backup would change existing provenance');
       if (!prior) await tx.appendProvenance(proof);
     }
+    for (const source of archive.collectionFences) tx.stopCollection(source);
+    for (const id of archive.characterUseBlocks) tx.blockCharacterUse(id);
   }
 }

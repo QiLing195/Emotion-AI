@@ -3,12 +3,12 @@ import { join, resolve } from 'node:path';
 import type { DatabaseSync, SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import { DAO_PROJECTION_VERSION } from '../contracts/dao-v31/index.ts';
 import type {
-  AgentAccountabilityLedger, CommitRecord, DaoEnv, DaoOperationId, DaoScope, DataConsent,
+  AgentAccountabilityLedger, CommitRecord, DaoEnv, DaoOperationId, DaoScope, DaoStreamFrames, DataConsent,
   IdempotencyResult, ProjectionCheckpoint, ProvenanceRecord, SystemEvent, TaskRecord, TaskStatus,
 } from '../contracts/dao-v31/index.ts';
 import type {
-  ConsentedEntity, DataLayer, HistoryEntry, M1PersistencePort, M1ReadTransaction,
-  M1WriteTransaction, RuntimeNotification, RuntimeRecord, Tombstone,
+  CollectionIdentity, ConsentedEntity, DataLayer, HistoryEntry, M1PersistencePort, M1ReadTransaction,
+  M1WriteTransaction, MemoryGovernanceEntry, RuntimeNotification, RuntimeRecord, Tombstone,
 } from './m1Types.ts';
 import { conflict, DaoError } from './errors.ts';
 import { sameScope } from './sessionAuth.ts';
@@ -18,6 +18,7 @@ import { memoryTerms } from './trackTypes.ts';
 import type { AppraisalJob, CircuitState, MemoryCandidate, MemoryQuery, TrackMetrics } from './trackTypes.ts';
 import type { TaskControl, TaskReceipt, TaskTransition } from './taskTypes.ts';
 import { matchesReceipt, TASK_ACCEPTOR, TASK_REVIEWER } from './taskPolicy.ts';
+import type { ChatTurn } from './chatTypes.ts';
 
 const filter = 'owner_id = ? AND env = ? AND character_id = ? AND session_id = ?';
 const scopeValues = (scope: DaoScope) => [scope.ownerId, scope.env, scope.characterId, scope.sessionId] as const;
@@ -211,6 +212,72 @@ class ScopedTransaction implements M1WriteTransaction {
     this.#run(`UPDATE scopes SET memory_version = memory_version + 1 WHERE ${filter}`);
   }
 
+  memorySlot(slot: string) {
+    return this.#bodies<MemoryGovernanceEntry>(`SELECT body FROM memory_governance WHERE ${filter}
+      AND slot = ? AND status <> 'superseded' ORDER BY entity_id`, slot);
+  }
+
+  saveGovernedMemory(entry: MemoryGovernanceEntry) {
+    const id = entry.record.entityId;
+    this.#run(`INSERT INTO memory_governance (${scopeColumns}, entity_id, slot, status, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (${scopeColumns}, entity_id) DO UPDATE SET status = excluded.status, body = excluded.body`,
+    id, entry.slot, entry.status, JSON.stringify(entry));
+    this.#writeStatement(`UPDATE entities SET body = json_set(body, '$.body.governance', json(?))
+      WHERE ${filter} AND entity_id = ?`).run(JSON.stringify(entry), ...this.#keys, id);
+    if (entry.status !== 'verified') {
+      this.#writeStatement('DELETE FROM memory_search WHERE scope_id = ? AND entity_id = ?').run(JSON.stringify(this.#keys), id);
+      this.#run(`DELETE FROM memory_terms WHERE ${filter} AND entity_id = ?`, id);
+      this.#incrementMemoryVersion();
+    }
+  }
+
+  characterUseBlocked(entityId: string) {
+    return Boolean(this.#one(`SELECT 1 FROM character_use_blocks WHERE ${filter} AND entity_id = ?`, entityId));
+  }
+
+  characterUseBlocks() {
+    return this.#rows(`SELECT entity_id FROM character_use_blocks WHERE ${filter} ORDER BY entity_id`).map((row) => String(row.entity_id));
+  }
+
+  blockCharacterUse(entityId: string) {
+    return this.#run(`INSERT INTO character_use_blocks (${scopeColumns}, entity_id) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT DO NOTHING`, entityId).changes !== 0;
+  }
+
+  collectionStopped(source: CollectionIdentity) {
+    return Boolean(this.#one(`SELECT 1 FROM collection_fences WHERE ${filter}
+      AND source_id = ? AND category = ? AND sensitivity = ?`, source.sourceId, source.category, source.sensitivity));
+  }
+
+  collectionFences() {
+    return this.#rows(`SELECT source_id, category, sensitivity FROM collection_fences WHERE ${filter}
+      ORDER BY source_id, category, sensitivity`).map((row): CollectionIdentity => ({
+      sourceId: String(row.source_id), category: row.category as CollectionIdentity['category'],
+      sensitivity: row.sensitivity as CollectionIdentity['sensitivity'],
+    }));
+  }
+
+  chatTurn(key: string) {
+    return this.#oneBody<ChatTurn>(`SELECT body FROM chat_turns WHERE ${filter} AND request_key = ?`, key);
+  }
+
+  saveChatTurn(turn: ChatTurn) {
+    const id = turn.entityId || turn.turnId;
+    this.#run(`INSERT INTO chat_turns (${scopeColumns}, request_key, entity_id, body) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (${scopeColumns}, request_key) DO UPDATE SET body = excluded.body`, turn.key, id, JSON.stringify(turn));
+  }
+
+  stopCollection(source: CollectionIdentity) {
+    return this.#run(`INSERT INTO collection_fences (${scopeColumns}, source_id, category, sensitivity) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT DO NOTHING`, source.sourceId, source.category, source.sensitivity).changes !== 0;
+  }
+
+  bumpConsentVersion(expected: number) {
+    if (this.#run(`UPDATE scopes SET consent_version = consent_version + 1 WHERE ${filter} AND consent_version = ?`, expected).changes !== 1) {
+      throw conflict('Consent version changed');
+    }
+  }
+
   memoryCandidates(query: MemoryQuery, limit: number): readonly MemoryCandidate[] {
     type Hit = { textRank: number | null; metadataMatches: number };
     const hits = new Map<string, Hit>();
@@ -285,9 +352,22 @@ class ScopedTransaction implements M1WriteTransaction {
       this.#run(`INSERT INTO tombstones (${scopeColumns}, entity_id, body) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT (${scopeColumns}, entity_id) DO NOTHING`, id, JSON.stringify(marker));
       this.#writeStatement('DELETE FROM memory_search WHERE scope_id = ? AND entity_id = ?').run(JSON.stringify(this.#keys), id);
+      this.#run(`UPDATE chat_turns SET body = json_set(body, '$.status', 'forgotten', '$.fingerprint', '', '$.lease', '', '$.expiresAt', 0)
+        WHERE ${filter} AND entity_id = ?`, id);
       this.#run(`DELETE FROM entities WHERE ${filter} AND entity_id = ?`, id);
       if (wasMemory) this.#incrementMemoryVersion();
     }
+  }
+
+  rebuildMemoryIndex() {
+    this.#writeStatement("INSERT INTO memory_search(memory_search) VALUES ('rebuild')").run();
+  }
+
+  sealHypothesis(id: string, value: DaoStreamFrames['shadow_psychology']['data']) {
+    this.#verify(value.scope);
+    this.#writeStatement(`UPDATE entities SET body = json_set(body, '$.body.hypothesis', json(?))
+      WHERE ${filter} AND entity_id = ? AND layer = 'hypothesis' AND json_type(body, '$.body.hypothesis') IS NULL`,
+    ).run(JSON.stringify(value), ...this.#keys, id);
   }
 
   async getProvenance(entityId: string) {
@@ -544,6 +624,13 @@ export class SqliteDaoStore implements M1PersistencePort {
     `).all(now, limit).map((row): DaoScope => ({
       ownerId: String(row.owner_id), env, characterId: String(row.character_id), sessionId: String(row.session_id),
     })));
+  }
+
+  compactDeleted(env: DaoEnv) {
+    return serial(this.#path(env), () => {
+      const db = this.#connection(env);
+      db.exec('PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);');
+    });
   }
 
   async close() {

@@ -10,7 +10,9 @@ M1 已启用健康、授权列表与更新、手动记录、观察列表、溯�
 
 M2a 的情绪投影、调节状态、情绪溯源以及 A/B1/B2/C/D 指标由现有 `GET /api/dao/state/snapshot` 返回。实时进度走 `track_update`。B1 冷启动或查询超时可返回空召回并标记降级，前端按现有轨道字段显示。四轨运行时为服务端内部入口，公开对话按计划在 M3 接入。 [M2a 验收](V3.1-M2a.md)
 
-M2b 启用任务提交、列表、审批、取消和责任账本查询。累计上线 16 个 REST/SSE 操作，任务实时进度使用既有 `task_status` 帧。SQLite 健康检查的 `schemaVersion` 为 `3`，HTTP 契约保持 `3.1.0`。 [M2b 验收](V3.1-M2b.md)
+M2b 启用任务提交、列表、审批、取消和责任账本查询，实时进度使用 `task_status`。 [M2b 验收](V3.1-M2b.md)
+
+M3 上线治理、心理分析和对话流，共已启用 20 个 REST/SSE 操作。SQLite 健康检查的 `schemaVersion` 为 `4`，HTTP 契约保持 `3.1.0`。 [M3 验收](V3.1-M3.md)
 
 在项目根目录打开 PowerShell，使用 Node 22.20 或该大版本的更新补丁。设置会话签名密钥与本地所有者，再签发 15 分钟的限定作用域令牌并启动开发服务。
 
@@ -76,6 +78,21 @@ const health = await fetch('/api/dao/health', { headers }).then((response) => re
 
 每个可执行动作都需要对应 App 的 `DeviceUsage / Personal` 读取权限。若授权用 `dataScope` 限制动作，须包含该意图。Low 可自动进入队列，Medium 和 High 需所有者审批。R25 的目标分解由服务端内部入口提供。Web Console 可通过任务状态和账本展示进度，并按 `goalId` 汇总。
 
+## M3 对话、记忆与 Shadow 联调
+
+对话可沿用 M1 本地签发的 Bearer 令牌。通过 `PUT /api/dao/consents/UserProvided` 为 `sourceId: "dao-chat"`、`sensitivity: "Personal"`、`collectionMode: "on_demand"` 提交授权。写入当前 `expectedConsentVersion` 与新幂等键。聊天用途为 `chat-reply`，要求 `allowRead`、`allowUpload` 和 `allowCharacterUse`。如需限定数据范围，可设置 `dataScope: ["chat-message"]`。可选的 `shadow-analysis` 用途同时要求 `allowAnalysis` 与 `allowPsychologicalInference`。服务端通过环境变量 `DEEPSEEK_API_KEY` 配置模型，收到请求前先检查授权。 [DeepSeek 流式接口](https://api-docs.deepseek.com/api/create-chat-completion/)
+
+| 操作 | 使用方式 |
+|---|---|
+| `POST /api/dao/chat/reply` | 提交 `{"turnType":"message","message":"你好","expectedConsentVersion":1}`，用 `fetch` 读取 SSE。以 `reply_started` 的 `turnId` 和 `mode` 初始化。收到 `safety_replaced` 时，用 `replacement` 覆盖当前显示内容。提交 `{"turnType":"session_end","expectedConsentVersion":1}` 结束本轮会话并触发获准的 Shadow 窗口。 |
+| `POST /api/dao/psychology/analyze` | 提交当前授权版本，可选 `fromSequence` 与 `throughSequence`。返回 202 与 Shadow 任务标识。 |
+| `GET /api/dao/psychology/hypotheses` | 按 `limit` 与 `cursor` 浏览授权范围内仍有效的候选。实时更新走运行时流的 `shadow_psychology`。 |
+| `POST /api/dao/governance/forget` | 提交 `action` 和当前授权版本，返回 202 及处理结果。同键重试返回原处理结果。 |
+
+治理动作可以独立使用。 `revoke_future_collection` 按 `sourceId`、`category`、`sensitivity` 阻止未来采集并保留授权范围内的历史读取。 `delete_collected_data` 接收 `target: { kind, entityId }`，沿溯源链删除派生内容。 `correct_inference` 提交 `target` 与 `correction`，保留来源并淘汰旧推断及其派生项。 `prohibit_character_use` 给 `target` 和其后代设置角色使用限制，继续允许所有者按原授权查看。
+
+可用 `POST /api/dao/data/records` 的 `type: "memory-note"` 保存手动记忆证据。 `data` 包含 `title`、`subject`、`slotKey`、`timeScope` 和 `value`。来源同时需要读取、上传、分析和长期记忆授权，并涵盖该数据类型。冲突时，两组候选均暂停召回。用户核实后可提交 `data.confirm: true`，让新记录取代冲突版本。记录和记忆派生在同一事务完成。用返回的 `recordId` 查询溯源树可取得记忆标识。
+
 ## 鉴权与通用行为
 
 - 每个操作携带 `Authorization: Bearer <token>`、`X-Dao-Env: prod|exp`、`X-Dao-Character-Id`、`X-Dao-Session-Id`。服务端验签后从身份声明解析 `ownerId`，并验证三项请求作用域。开发环境使用服务端签发的会话令牌。客户端提交的身份字段不得改变授权主体。
@@ -95,7 +112,7 @@ const health = await fetch('/api/dao/health', { headers }).then((response) => re
 
 - 运行时事件附有供同一作用域断线续订的流 ID。客户端以 `Last-Event-ID` 恢复，服务端按当前授权筛选可补发内容。游标不可用时推送 `stream_reset`，客户端刷新快照与仍可读取的事件。流 ID 与持久事件 `sequence` 语义独立。
 - M1 的运行时流初次连接发送 `: connected\n\n`，随后每 25 秒发送 `: ping\n\n`，即使期间没有业务事件。注释帧不更新游标。初次订阅从当前出站位置接收新增事件，客户端可先连接，再读快照和历史事件并按序合并。令牌到期会收到 `UNAUTHENTICATED` 错误帧，续签后用最近的业务事件 ID 重连。
-- 对话的用户消息提交 `turnType: message`。显式结束提交 `turnType: session_end`，触发授权范围内的 Shadow 批处理。流式回复先发 `reply_started`，随后发已审核的 `reply_delta` 帧。高风险用 Strict，常规用 Buffered，Fast 用于低风险的简单请求。Buffered 使用前一句重叠上下文，按句末标点、最多 100 字或 1500 ms 触发审核。
+- 对话的用户消息提交 `turnType: message`。显式结束提交 `turnType: session_end`，触发授权范围内的 Shadow 批处理。流式回复先发 `reply_started`，随后发已审核的 `reply_delta` 帧。高风险用 Strict，常规用 Buffered，Fast 用于低风险的简单请求。Buffered 保留重叠上下文，按句末标点、最多 100 字或 1500 ms 触发审核。
 - 发出 `safety_replaced` 后，客户端用 `replacement` 替换该轮的可见回复，后续只接收原因是 `safety_replaced` 的 `reply_done` 或终止错误。已发送的网络内容无法撤回，因此未经审核的片段不得发送。
 
 腾讯云部署可对运行时流使用独立 Nginx 路径。下例关闭缓存及缓冲，并允许心跳间隔内的空闲时间。上游 Express 响应始终携带 `X-Accel-Buffering: no`。 [Nginx HTTP 代理文档](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)

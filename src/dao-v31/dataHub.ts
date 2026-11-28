@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type {
-  ConsentDimension, DaoResponseData, DaoScope, DataCategory,
+  ConsentDimension, DaoRequestBody, DaoResponseData, DaoScope, DataCategory,
   DataConsent, EntityRef, JsonObject, ProvenanceRecord, SensitivityLevel, SystemEvent,
 } from '../contracts/dao-v31/index.ts';
 import type {
@@ -11,9 +11,10 @@ import { ConsentManager, ConsentView } from './consentManager.ts';
 import { StateCoordinator, staleConsent } from './stateCoordinator.ts';
 import type { IdempotencyKey } from './idempotency.ts';
 import { idempotent } from './idempotency.ts';
-import { conflict, denied, invalid, missing } from './errors.ts';
+import { conflict, DaoError, denied, invalid, missing } from './errors.ts';
 import { isIdentifier } from './sessionAuth.ts';
 import { grantKey } from './m1Types.ts';
+import { isChatMessage } from './chatTypes.ts';
 
 export const layerKinds: Record<DataLayer, EntityRef['kind']> = {
   raw_event: 'event', observation: 'observation', pattern: 'pattern', hypothesis: 'hypothesis', memory: 'memory', insight: 'insight',
@@ -39,6 +40,8 @@ type DerivedInput = Readonly<{
   consentVersion: number;
   memoryGovernanceApproved?: boolean;
   versions?: ProvenanceRecord['versions'];
+  actorId?: string;
+  shadow?: boolean;
 }>;
 
 function matchesFilter(use: DataUse | DataConsent, filter: Filter) {
@@ -60,6 +63,20 @@ export function readRequirements(view: ConsentView, entity: ConsentedEntity, now
   return days === undefined || now - Date.parse(entity.occurredAt) < days * DAY;
 }
 
+function availableMemory(entity: ConsentedEntity) {
+  const governance = entity.body.governance;
+  return entity.layer !== 'memory' || entity.body.governed !== true
+    || (governance && typeof governance === 'object' && 'status' in governance && governance.status === 'verified');
+}
+
+export function psychologicalEvidenceUse(entity: ConsentedEntity): DataUse {
+  return isChatMessage(entity) ? { ...entity.use, purpose: 'shadow-analysis' } : entity.use;
+}
+
+function admitsPsychologyParent(view: ConsentView, child: ConsentedEntity, parent: ConsentedEntity | undefined | null) {
+  return child.body.hypothesis === undefined || Boolean(parent && view.resolve(psychologicalEvidenceUse(parent), 'allowPsychologicalInference'));
+}
+
 export function visibleEntities(entities: readonly ConsentedEntity[], proofs: readonly ProvenanceRecord[], view: ConsentView, now: number) {
   const byId = new Map(entities.map((entity) => [entity.ref.entityId, entity]));
   const parents = new Map<string, string[]>();
@@ -73,7 +90,8 @@ export function visibleEntities(entities: readonly ConsentedEntity[], proofs: re
     if (memo.has(id)) return memo.get(id)!;
     const entity = byId.get(id);
     memo.set(id, false);
-    if (!entity || !readRequirements(view, entity, now) || !(parents.get(id) ?? []).every(allowed)) return false;
+    if (!entity || !readRequirements(view, entity, now) || !availableMemory(entity)
+      || !(parents.get(id) ?? []).every((id) => admitsPsychologyParent(view, entity, byId.get(id)) && allowed(id))) return false;
     memo.set(id, true);
     return true;
   };
@@ -115,9 +133,10 @@ export class PersonalDataHub {
       if (available.has(key)) return available.get(key)!;
       available.set(key, false);
       const item = tx.entity(ref.entityId);
-      if (!item || item.ref.kind !== ref.kind || !readRequirements(view, item, now)) return false;
+      if (!item || item.ref.kind !== ref.kind || !readRequirements(view, item, now) || !availableMemory(item)
+        || (use === 'allowCharacterUse' && (tx.characterUseBlocked(ref.entityId) || item.body.hypothesis !== undefined))) return false;
       for (const proof of await tx.getProvenance(ref.entityId)) {
-        for (const parent of proof.upstream) if (!await permits(parent)) return false;
+        for (const parent of proof.upstream) if (!admitsPsychologyParent(view, item, tx.entity(parent.entityId)) || !await permits(parent)) return false;
       }
       available.set(key, true);
       return true;
@@ -129,13 +148,18 @@ export class PersonalDataHub {
     return visible;
   }
 
-  ingest(scope: DaoScope, input: ManualRecord, key?: IdempotencyKey) {
+  ingest(scope: DaoScope, input: ManualRecord, key?: IdempotencyKey,
+    complete?: (tx: M1WriteTransaction, collected: RecordReceipt, use: DataUse) => Promise<unknown>) {
     return this.#store.write(scope, async (tx) => {
       const use = dataUse({ ...input, collectionMode: 'manual', dataScope: [input.type] });
       const view = await this.#consent.view(tx);
       const current = view.resolve(use, 'allowUpload');
       if (!current) throw denied();
-      const { result, repeated } = await idempotent<RecordReceipt>(tx, key, () => this.#ingest(tx, use, input, current, view));
+      const { result, repeated } = await idempotent<RecordReceipt>(tx, key, async () => {
+        const receipt = await this.#ingest(tx, use, input, current, view);
+        await complete?.(tx, receipt, use);
+        return receipt;
+      });
       if (repeated && !(await this.visible(tx)).entities.has(result.recordId)) throw missing();
       if (!repeated) return result;
       const allowed = (await this.visible(tx)).proofIds;
@@ -146,6 +170,7 @@ export class PersonalDataHub {
   async #ingest(tx: M1WriteTransaction, use: DataUse, input: ManualRecord, grant: DataConsent, view: ConsentView): Promise<RecordReceipt> {
     const consentVersion = await tx.getConsentVersion();
     if (consentVersion !== input.expectedConsentVersion) throw staleConsent('pre_commit');
+    if (tx.collectionStopped(use)) throw denied('Future collection is revoked for this source');
     const raw: EntityRef = { kind: 'event', entityId: randomUUID() };
     const observation: EntityRef = { kind: 'observation', entityId: randomUUID() };
     const eventId = randomUUID();
@@ -201,16 +226,23 @@ export class PersonalDataHub {
     const dependencies = input.upstream.map((ref) => ({ ref, entity: tx.entity(ref.entityId) }));
     if (dependencies.some(({ ref, entity }) => !entity || entity.ref.kind !== ref.kind
       || order.indexOf(entity.layer) >= order.indexOf(input.layer))) throw conflict('Derived evidence is missing, forgotten or out of order');
-    const active = (await this.visible(tx)).entities;
+    const active = await this.authorizedEvidence(tx, input.upstream);
     if (dependencies.some(({ ref }) => !active.has(ref.entityId))) throw denied('Upstream evidence is not authorized');
     const ref: EntityRef = { kind: layerKinds[input.layer], entityId: input.entityId };
     const occurredAt = new Date(this.#now()).toISOString();
     const proof: ProvenanceRecord = {
       recordId: randomUUID(), scope: tx.scope, kind: input.versions ? 'processed' : 'derived',
-      entity: ref, upstream: input.upstream, actor: { actorId: 'personal-data-hub', kind: 'module' },
+      entity: ref, upstream: input.upstream, actor: { actorId: input.actorId ?? 'personal-data-hub', kind: 'module' },
       ...(input.versions && { versions: input.versions }),
       consentId: grant.consentId, consentVersion: input.consentVersion, occurredAt,
     };
+    if (input.shadow) {
+      if (input.layer !== 'hypothesis') throw invalid('Shadow writes are limited to hypotheses');
+      const newest = Math.max(...dependencies.map(({ entity }) => entity!.sequence));
+      tx.insertEntity({ ref, layer: input.layer, use, body: input.body, occurredAt, sequence: newest });
+      await tx.appendProvenance(proof);
+      return ref;
+    }
     await this.#coordinator.apply(tx, {
       eventId: randomUUID(), eventType: 'DataDerived', source: 'personal-data-hub', occurredAt,
       baseVersion: tx.runtime()?.state.stateVersion ?? 0, consentVersion: input.consentVersion,
@@ -302,28 +334,89 @@ export class PersonalDataHub {
     });
   }
 
-  /** M1 persistence fence. The public four-action ForgetRequest route belongs to M3. */
-  forget(scope: DaoScope, target: EntityRef, expectedConsentVersion: number): Promise<DaoResponseData<'forget'>> {
-    return this.#store.write(scope, async (tx) => {
-      if (await tx.getConsentVersion() !== expectedConsentVersion) throw staleConsent('pre_commit');
-      const old = tx.tombstone(target.entityId);
-      if (old?.ref.kind === target.kind) return {
-        requestId: old.requestId, tombstoneId: old.ref.entityId, status: 'completed',
-        affectedCount: 0, consentVersion: expectedConsentVersion,
-      };
-      if (tx.entity(target.entityId)?.ref.kind !== target.kind) throw missing();
-      const affected = tx.descendants(target.entityId)
-        .flatMap((id) => { const found = tx.entity(id); return found ? [found] : []; });
-      const requestId = randomUUID();
-      const time = new Date(this.#now()).toISOString();
-      const markers = affected.map(({ ref }) => ({ ref, requestId, forgottenAt: time }));
-      await this.#coordinator.apply(tx, {
-        eventId: requestId, eventType: 'DataForgotten', source: 'personal-data-hub',
-        occurredAt: time, baseVersion: tx.runtime()?.state.stateVersion ?? 0, consentVersion: expectedConsentVersion,
-        writeKind: 'governed', governanceApproved: true,
-        change: { kind: 'remove', keys: [], decrement: { key: 'manualRecords', amount: affected.filter((item) => item.layer === 'raw_event').length } },
-      }, (write) => write.removeEntities(markers));
-      return { requestId, tombstoneId: target.entityId, status: 'completed', affectedCount: affected.length, consentVersion: expectedConsentVersion };
-    });
+  forget(scope: DaoScope, target: EntityRef, expectedConsentVersion: number) {
+    return this.govern(scope, { action: 'delete_collected_data', target, expectedConsentVersion });
+  }
+
+  async govern(scope: DaoScope, input: DaoRequestBody<'forget'>, key?: IdempotencyKey): Promise<DaoResponseData<'forget'>> {
+    const { result, repeated } = await this.#store.write(scope, (tx) => idempotent(tx, key, () => this.#govern(tx, input)));
+    if (!repeated) this.#consent.notifyVersion(scope, result.consentVersion);
+    if (result.tombstoneId) await this.#store.compactDeleted(scope.env);
+    return result;
+  }
+
+  async #govern(tx: M1WriteTransaction, input: DaoRequestBody<'forget'>): Promise<DaoResponseData<'forget'>> {
+    let consentVersion = await tx.getConsentVersion();
+    if (consentVersion !== input.expectedConsentVersion) throw staleConsent('pre_commit');
+    const requestId = randomUUID();
+    const occurredAt = new Date(this.#now()).toISOString();
+    const result = (affectedCount: number) => ({ requestId, status: 'completed' as const, affectedCount, consentVersion });
+    const event = (eventType: string, change = { kind: 'mark' } as Parameters<StateCoordinator['apply']>[1]['change']) =>
+      this.#coordinator.apply(tx, { eventId: requestId, eventType, source: 'personal-data-hub', occurredAt,
+        baseVersion: tx.runtime()?.state.stateVersion ?? 0, consentVersion, writeKind: 'governed', governanceApproved: true, change });
+
+    if (input.action === 'revoke_future_collection') {
+      if (!(await tx.listConsents()).some((grant) => grant.sourceId === input.sourceId
+        && grant.category === input.category && grant.sensitivity === input.sensitivity)) throw missing();
+      if (!tx.stopCollection(input)) return result(0);
+      tx.bumpConsentVersion(consentVersion);
+      consentVersion++;
+      await event('FutureCollectionRevoked');
+      tx.enqueue({ event: 'consent_revoked', data: { sourceId: input.sourceId, category: input.category, sensitivity: input.sensitivity, consentVersion } });
+      return result(1);
+    }
+
+    const { target } = input;
+    const root = tx.entity(target.entityId);
+    const marker = tx.tombstone(target.entityId);
+    if (input.action === 'delete_collected_data' && marker?.ref.kind === target.kind) {
+      return { ...result(0), requestId: marker.requestId, tombstoneId: target.entityId };
+    }
+    if (!root || root.ref.kind !== target.kind) throw missing();
+    const ownedInterpretation = input.action !== 'prohibit_character_use' && root.layer === 'memory' && root.body.governed === true
+      ? (await tx.getProvenance(target.entityId)).flatMap(({ upstream }) => upstream)
+        .find((ref) => ref.kind === 'pattern' && tx.entity(ref.entityId)?.body.interpretation === true)
+      : undefined;
+    const affected = tx.descendants(ownedInterpretation?.entityId ?? target.entityId)
+      .flatMap((id) => { const found = tx.entity(id); return found ? [found] : []; });
+    if (input.action === 'prohibit_character_use') {
+      const blocked = affected.filter(({ ref }) => tx.blockCharacterUse(ref.entityId)).length;
+      if (blocked) {
+        tx.bumpConsentVersion(consentVersion);
+        consentVersion++;
+        await event('CharacterUseProhibited');
+        tx.enqueue({ event: 'consent_revoked', data: { sourceId: root.use.sourceId, category: root.use.category,
+          sensitivity: root.use.sensitivity, consentVersion } });
+      }
+      return result(blocked);
+    }
+
+    const correction = input.action === 'correct_inference' ? input.correction.trim() : undefined;
+    if (correction !== undefined && (!correction || !['hypothesis', 'pattern', 'insight', 'memory'].includes(root.layer))) {
+      throw invalid('A correction requires a derived inference and non-empty text');
+    }
+    const parents = new Map<string, EntityRef>();
+    if (correction !== undefined) {
+      const pending = [target];
+      const seen = new Set<string>();
+      while (pending.length) {
+        const ref = pending.pop()!;
+        if (seen.has(ref.entityId)) continue;
+        seen.add(ref.entityId);
+        if (ref.kind === 'event' || ref.kind === 'observation') parents.set(ref.entityId, ref);
+        else pending.push(...(await tx.getProvenance(ref.entityId)).flatMap(({ upstream }) => upstream));
+      }
+    }
+    await event(correction === undefined ? 'DataForgotten' : 'InferenceCorrected',
+      { kind: 'remove', keys: [], decrement: { key: 'manualRecords',
+        amount: affected.filter((item) => item.layer === 'raw_event' && !isChatMessage(item)).length } });
+    tx.removeEntities(affected.map(({ ref }) => ({ ref, requestId, forgottenAt: occurredAt })));
+    tx.rebuildMemoryIndex();
+    if (correction !== undefined) {
+      if (!parents.size) throw new DaoError(409, 'CONFLICT', 'The inference has no retained source evidence for correction');
+      await this.deriveInTransaction(tx, { entityId: randomUUID(), layer: 'pattern', upstream: [...parents.values()], use: root.use,
+        body: { summary: correction, review: 'owner_corrected' }, consentVersion, actorId: tx.scope.ownerId });
+    }
+    return { ...result(affected.length), tombstoneId: target.entityId };
   }
 }

@@ -12,7 +12,12 @@ if (parentPort && typeof workerData === 'string') {
   const coordinator = new StateCoordinator(store);
   const consent = new ConsentManager(store, coordinator);
   const hub = new PersonalDataHub(store, consent, coordinator);
-  port.on('message', (work: MemoryWork) => {
+  port.on('message', (work: MemoryWork | 'close') => {
+    if (work === 'close') {
+      // Let SQLite release its connection and drain already queued reads before exiting.
+      void store.close().finally(() => port.close()).catch(() => {});
+      return;
+    }
     const complete = (reply: MemoryReply) => port.postMessage(reply);
     if (Date.now() >= work.deadline) { complete({ id: work.id, result: null }); return; }
     void store.read(work.scope, (tx) => Date.now() >= work.deadline ? null : lookupMemory(tx, hub, work.query, work.now))

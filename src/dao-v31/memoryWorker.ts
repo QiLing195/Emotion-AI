@@ -16,6 +16,7 @@ export class MemoryWorker {
   readonly #directory: string;
   #worker?: Worker;
   #closed = false;
+  #shutdown?: Promise<void>;
   #serial = 0;
   readonly #pending = new Map<number, {
     resolve: (result: QuickResult | null) => void; reject: (error: Error) => void;
@@ -63,8 +64,25 @@ export class MemoryWorker {
     });
   };
 
-  async close() {
+  close() {
     this.#closed = true;
-    await this.#worker?.terminate();
+    const worker = this.#worker;
+    if (!worker) return Promise.resolve();
+    this.#shutdown ??= this.#closeWorker(worker);
+    return this.#shutdown;
+  }
+
+  async #closeWorker(worker: Worker) {
+    worker.ref();
+    let deadline: NodeJS.Timeout | undefined;
+    const stopped = new Promise<void>((resolve) => worker.once('exit', () => resolve()));
+    try {
+      worker.postMessage('close');
+      const completed = await Promise.race([
+        stopped.then(() => true),
+        new Promise<false>((resolve) => { deadline = setTimeout(() => resolve(false), 6500); }),
+      ]);
+      if (!completed) await worker.terminate();
+    } finally { clearTimeout(deadline); }
   }
 }

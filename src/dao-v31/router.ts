@@ -1,6 +1,7 @@
 import express from 'express';
 import type { ErrorRequestHandler, Request, Response } from 'express';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -22,6 +23,11 @@ import { bodyFor, paramsFor, queryFor } from './validation.ts';
 import { createTrackRuntime } from './trackRuntime.ts';
 import { MemoryWorker } from './memoryWorker.ts';
 import { createTaskRuntime } from './taskRuntime.ts';
+import { ChatService } from './chatService.ts';
+import { DeepSeekModelProvider } from './modelProvider.ts';
+import type { ModelProvider } from './modelProvider.ts';
+import { PsychologicalAnalyst } from './psychology.ts';
+import { MemoryGovernance, ownerMemoryNote } from './memoryGovernance.ts';
 
 export interface DaoRouterOptions {
   readonly secret: string;
@@ -32,6 +38,7 @@ export interface DaoRouterOptions {
   readonly pollMs?: number;
   readonly autoRunTasks?: boolean;
   readonly taskPollMs?: number;
+  readonly modelProvider?: ModelProvider;
 }
 
 export type RouteContext = {
@@ -73,7 +80,11 @@ export function createDaoRouter(options: DaoRouterOptions) {
   const hub = new PersonalDataHub(store, consent, coordinator, now);
   const tasks = createTaskRuntime(store, consent, { now, automatic: options.autoRunTasks, pollMs: options.taskPollMs });
   const gateway = tasks.gateway;
-  const views = new DaoViews(store, hub, (tx, task) => gateway.publicView(tx, task));
+  const psychology = new PsychologicalAnalyst(store, hub, consent, now);
+  const memory = new MemoryGovernance(store, hub, consent, now);
+  const chat = new ChatService(store, consent, coordinator, psychology, options.modelProvider ?? new DeepSeekModelProvider(fetch, now), now);
+  const views = new DaoViews(store, hub, (tx, task) => gateway.publicView(tx, task),
+    (tx, id, visible) => psychology.view(tx, id, visible));
   const cursors = new DaoCursors(options.secret);
   const backups = new BackupService(store, consent, coordinator, now);
   const memoryWorker = new MemoryWorker(options.directory);
@@ -131,7 +142,10 @@ export function createDaoRouter(options: DaoRouterOptions) {
 
   router.post('/data/records', async (req, res) => {
     const input = bodyFor('createDataRecord', req.body);
-    const result = await hub.ingest(context(req).scope, input, writeKey(req, 'createDataRecord', '/data/records', input));
+    const note = input.type === 'memory-note' ? ownerMemoryNote(input.data) : undefined;
+    const result = await hub.ingest(context(req).scope, input, writeKey(req, 'createDataRecord', '/data/records', input),
+      note && ((tx, collected, use) => memory.rememberInTransaction(tx, { ...note, use,
+        expectedConsentVersion: input.expectedConsentVersion, evidence: [{ kind: 'event', entityId: collected.recordId }] })));
     await success(req, res, 201, result);
   });
 
@@ -187,6 +201,61 @@ export function createDaoRouter(options: DaoRouterOptions) {
     const body = bodyFor('restoreBackup', req.body);
     const restored = await backups.restore(context(req).scope, body, writeKey(req, 'restoreBackup', '/backup/restore', body));
     await success(req, res, 200, restored);
+  });
+
+  router.post('/governance/forget', async (req, res) => {
+    const { scope } = context(req);
+    const input = bodyFor('forget', req.body);
+    const value = await hub.govern(scope, input, writeKey(req, 'forget', '/governance/forget', input));
+    if (input.action === 'revoke_future_collection' || input.action === 'prohibit_character_use') {
+      await gateway.reconcileConsent(scope);
+      tasks.kick(scope);
+    }
+    await success(req, res, 202, value, value.consentVersion);
+  });
+
+  router.get('/psychology/hypotheses', async (req, res) => {
+    const { scope } = context(req);
+    const { cursor, limit = 50 } = queryFor('listHypotheses', numericQuery(req));
+    const purpose = 'psychology-hypotheses';
+    const after = cursor ? cursors.open(scope, purpose, cursor) : [0, ''];
+    if (!Array.isArray(after) || typeof after[0] !== 'number' || typeof after[1] !== 'string') throw invalid('Invalid hypothesis cursor');
+    const { items, next, version } = await psychology.list(scope, { sequence: after[0], id: after[1] }, limit);
+    await success(req, res, 200, { items, ...(next && { nextCursor: cursors.seal(scope, purpose, [next.sequence, next.id]) }) }, version);
+  });
+
+  router.post('/psychology/analyze', async (req, res) => {
+    const input = bodyFor('analyzePsychology', req.body);
+    const result = await psychology.analyze(context(req).scope, input, writeKey(req, 'analyzePsychology', '/psychology/analyze', input));
+    await success(req, res, 202, result);
+  });
+
+  router.post('/chat/reply', async (req, res) => {
+    const { scope, claims, requestId } = context(req);
+    const input = bodyFor('chatReply', req.body);
+    const prepared = await chat.prepare(scope, input, writeKey(req, 'chatReply', '/chat/reply', input));
+    const controller = new AbortController();
+    const abort = () => controller.abort(new Error('Chat connection closed'));
+    const expiry = setTimeout(abort, Math.max(1, claims.expiresAt - now()));
+    res.once('close', abort);
+    try {
+      if (res.destroyed) abort();
+      else {
+        res.status(200).set({ 'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no' });
+        res.flushHeaders();
+      }
+      await chat.serve(scope, input, prepared, async (frame) => {
+        controller.signal.throwIfAborted();
+        if (!res.write('event: ' + frame.event + '\ndata: ' + JSON.stringify({
+          scope, meta: metadata(requestId, now(), input.expectedConsentVersion), data: frame.data,
+        }) + '\n\n')) await once(res, 'drain', { signal: controller.signal });
+      }, controller.signal);
+    } finally {
+      clearTimeout(expiry);
+      res.off('close', abort);
+      if (!res.destroyed) res.end();
+    }
   });
 
   router.post('/tasks', async (req, res) => {

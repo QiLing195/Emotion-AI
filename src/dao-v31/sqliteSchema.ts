@@ -14,7 +14,7 @@ const scoped = (body: string) => `
   FOREIGN KEY (${scopeColumns}) REFERENCES scopes (${scopeColumns})
 `;
 
-export const SQLITE_SCHEMA_VERSION = 3;
+export const SQLITE_SCHEMA_VERSION = 4;
 export const BUSY_TIMEOUT = 5000;
 
 export function openDatabase(path: string): DatabaseSync {
@@ -167,6 +167,30 @@ export function openDatabase(path: string): DatabaseSync {
           FOREIGN KEY (${scopeColumns}, task_id) REFERENCES task_records (${scopeColumns}, task_id)
         `)});
         INSERT INTO schema_migrations VALUES (3);
+      `);
+    }
+    if (version < 4) {
+      db.exec(`
+        CREATE TABLE memory_governance (${scoped(`
+          entity_id TEXT NOT NULL, slot TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL,
+          PRIMARY KEY (${scopeColumns}, entity_id),
+          FOREIGN KEY (${scopeColumns}, entity_id) REFERENCES entities (${scopeColumns}, entity_id) ON DELETE CASCADE
+        `)});
+        CREATE INDEX memory_governance_slot ON memory_governance (${scopeColumns}, slot, status);
+        CREATE TABLE character_use_blocks (${scoped(`
+          entity_id TEXT NOT NULL, PRIMARY KEY (${scopeColumns}, entity_id),
+          FOREIGN KEY (${scopeColumns}, entity_id) REFERENCES entities (${scopeColumns}, entity_id) ON DELETE CASCADE
+        `)});
+        CREATE TABLE collection_fences (${scoped(`
+          source_id TEXT NOT NULL, category TEXT NOT NULL, sensitivity TEXT NOT NULL,
+          PRIMARY KEY (${scopeColumns}, source_id, category, sensitivity)
+        `)});
+        CREATE TABLE chat_turns (${scoped(`
+          request_key TEXT NOT NULL, entity_id TEXT NOT NULL, body TEXT NOT NULL,
+          PRIMARY KEY (${scopeColumns}, request_key)
+        `)});
+        CREATE INDEX chat_turns_entity ON chat_turns (${scopeColumns}, entity_id);
+        INSERT INTO schema_migrations VALUES (4);
       `);
     }
     db.exec('COMMIT');

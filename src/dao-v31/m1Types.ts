@@ -6,6 +6,7 @@ import type {
 import type { EmotionCommand, EmotionRuntimeState } from './emotionModel.ts';
 import type { AppraisalJob, CircuitState, MemoryQuery, MemoryCandidate, TrackMetrics } from './trackTypes.ts';
 import type { TaskControl, TaskReceipt, TaskTransition } from './taskTypes.ts';
+import type { ChatTurn } from './chatTypes.ts';
 
 export type GrantIdentity = Readonly<{
   sourceId: string;
@@ -20,6 +21,7 @@ export function grantKey(grant: GrantIdentity): string {
 }
 
 export type DataUse = GrantIdentity & Readonly<{ purpose: string; dataScope?: readonly string[] }>;
+export type CollectionIdentity = Pick<DataUse, 'sourceId' | 'category' | 'sensitivity'>;
 export type GrantUse = DataUse & Readonly<{ permission: ConsentDimension }>;
 export type DataLayer = 'raw_event' | 'observation' | 'pattern' | 'hypothesis' | 'memory' | 'insight';
 
@@ -60,10 +62,17 @@ export type Tombstone = Readonly<{
   forgottenAt: string;
 }>;
 
+export type MemoryGovernanceEntry = Readonly<{
+  record: EntityRef; interpretation: EntityRef; slot: string; valueHash: string;
+  status: 'verified' | 'disputed' | 'superseded';
+  supersedes: readonly string[]; disputed: readonly string[];
+}>;
+
 export type RuntimeNotification =
   | { readonly event: 'system_event' | 'commit_record'; readonly eventId: string }
   | { readonly event: 'track_update'; readonly data: DaoStreamFrames['track_update']['data'] }
   | { readonly event: 'task_status'; readonly transition: number }
+  | { readonly event: 'shadow_psychology'; readonly entityId: string }
   | { readonly event: 'consent_revoked'; readonly data: {
     readonly category: DataCategory; readonly sensitivity: SensitivityLevel;
     readonly sourceId: string; readonly consentVersion: number;
@@ -101,6 +110,12 @@ export interface M1ReadTransaction extends DaoReadTransaction {
   searchMemory(terms: string, limit: number): readonly ConsentedEntity[];
   memoryCandidates(query: MemoryQuery, limit: number): readonly MemoryCandidate[];
   memoryIndexVersion(): number;
+  memorySlot(slot: string): readonly MemoryGovernanceEntry[];
+  characterUseBlocked(entityId: string): boolean;
+  characterUseBlocks(): readonly string[];
+  collectionStopped(source: CollectionIdentity): boolean;
+  collectionFences(): readonly CollectionIdentity[];
+  chatTurn(key: string): ChatTurn | null;
   trackMetrics(): readonly TrackMetrics[];
   getAppraisalJob(jobId: string): AppraisalJob | null;
   appraisalJobs(): readonly AppraisalJob[];
@@ -118,6 +133,13 @@ export interface M1WriteTransaction extends M1ReadTransaction, DaoWriteTransacti
   setEventFingerprint(eventId: string, fingerprint: string): void;
   insertEntity(entity: ConsentedEntity): void;
   removeEntities(tombstones: readonly Tombstone[]): void;
+  rebuildMemoryIndex(): void;
+  saveGovernedMemory(entry: MemoryGovernanceEntry): void;
+  blockCharacterUse(entityId: string): boolean;
+  stopCollection(source: CollectionIdentity): boolean;
+  bumpConsentVersion(expected: number): void;
+  sealHypothesis(id: string, value: DaoStreamFrames['shadow_psychology']['data']): void;
+  saveChatTurn(turn: ChatTurn): void;
   enqueue(notification: RuntimeNotification): void;
   keepBackup(sha256: string, stateVersion: number, createdAt: string): void;
   setTrackMetrics(value: TrackMetrics): void;
@@ -133,6 +155,7 @@ export interface M1PersistencePort extends DaoPersistencePort {
   write<T>(scope: DaoScope, operation: (tx: M1WriteTransaction) => Promise<T> | T): Promise<T>;
   health(env: DaoEnv): Promise<DaoResponseData<'getHealth'>['sqlite']>;
   dueTaskScopes(env: DaoEnv, now: number, limit: number): Promise<readonly DaoScope[]>;
+  compactDeleted(env: DaoEnv): Promise<void>;
 }
 
 export type ManualRecord = DaoRequestBody<'createDataRecord'>;
