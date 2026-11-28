@@ -200,6 +200,7 @@ function readArchive(snapshot: JsonObject, scope: DaoScope): Archive {
   });
   assertUnique([...entities, ...tombstones].map((item) => item.ref.entityId));
   const byId = new Map(entities.map((item) => [item.ref.entityId, item]));
+  const deleted = new Map(tombstones.map((item) => [item.ref.entityId, item]));
   const characterUseBlocks = list(data.characterUseBlocks ?? []).map((id) => {
     if (!isIdentifier(id) || !byId.has(id)) throw invalid('Invalid backup character-use fence');
     return id;
@@ -216,6 +217,12 @@ function readArchive(snapshot: JsonObject, scope: DaoScope): Archive {
     assertScope(proof.scope);
     if (byId.get(proof.entity.entityId)?.ref.kind !== proof.entity.kind
       || proof.upstream.some((ref) => byId.get(ref.entityId)?.ref.kind !== ref.kind)) throw invalid('Backup lineage is missing evidence');
+    const invalidation = proof.invalidation;
+    if (proof.kind === 'invalidated' && invalidation && ['profile-corrected', 'profile-rejected'].includes(invalidation.reason)
+      && (proof.upstream.length !== 0 || invalidation.affected.length === 0 || invalidation.affected.some((ref) => {
+        const found = deleted.get(ref.entityId);
+        return found?.requestId !== invalidation.requestId || found.ref.kind !== ref.kind;
+      }))) throw invalid('Backup invalidation does not match its deletion fences');
     return proof;
   });
   assertUnique(lineage.map((proof) => proof.recordId));

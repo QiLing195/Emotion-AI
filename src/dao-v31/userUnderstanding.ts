@@ -10,6 +10,7 @@ import type { IdempotencyKey } from './idempotency.ts';
 import type { ConsentedEntity, DataUse, M1PersistencePort, M1ReadTransaction, M1WriteTransaction } from './m1Types.ts';
 import { staleConsent, StateCoordinator } from './stateCoordinator.ts';
 import { validateSchema } from './validation.ts';
+import { corroboratesHypothesis, hasDiagnosticWording, isProfileStatement } from './profileEvidence.ts';
 
 type Profile = DaoResponseData<'getUserProfile'>;
 type Item = Profile['items'][number];
@@ -22,7 +23,13 @@ export const layers = ['U0', 'U1', 'U2', 'U3', 'U4'] as const;
 export const profilePurpose = 'user-understanding';
 const duration = 86_400_000;
 const lifetime: Record<Layer, number> = { U0: 180 * duration, U1: 2 * duration, U2: 90 * duration, U3: 30 * duration, U4: 365 * duration };
-const unknownAt = '1970-01-01T00:00:00.000Z';
+
+function unknownLayer(layer: Layer, now: number): Item {
+  const span = lifetime[layer];
+  const createdAt = Math.floor(now / span) * span;
+  return { itemId: 'unknown-' + layer, layer, status: 'unknown', confidence: 'unknown', evidenceRefs: [],
+    createdAt: new Date(createdAt).toISOString(), expiresAt: new Date(createdAt + span).toISOString() };
+}
 
 function profileText(value: string) {
   const clean = value.normalize('NFKC').trim();
@@ -49,7 +56,9 @@ export class UserUnderstanding {
     private readonly consent: ConsentManager, private readonly coordinator: StateCoordinator, private readonly now = Date.now) {}
 
   async addNote(tx: M1WriteTransaction, layer: Layer, title: string, evidence: Evidence, version: number) {
-    return this.#insert(tx, { layer, title, origin: 'owner', status: 'candidate', confidence: 1, evidence: [evidence.ref] },
+    const stated = isProfileStatement(title);
+    return this.#insert(tx, { layer, title: stated ? title : undefined, origin: 'owner',
+      status: stated ? 'candidate' : 'unknown', confidence: stated ? 1 : 'unknown', evidence: [evidence.ref] },
       { ...evidence.use, purpose: profilePurpose }, version);
   }
 
@@ -64,8 +73,10 @@ export class UserUnderstanding {
     })) return;
     const layer = ['stress_coping', 'emotion_regulation', 'cognitive_appraisal'].includes(hypothesis.framework) ? 'U1' : 'U3';
     const refs = [{ kind: 'hypothesis', entityId: hypothesis.hypothesisId }] as const;
-    await this.#insert(tx, { layer, title: hypothesis.summary, origin: 'hypothesis', status: 'candidate',
-      confidence: hypothesis.confidence, evidence: refs, maxExpiry: Date.parse(hypothesis.expiresAt) }, profileUse, version);
+    const supported = corroboratesHypothesis(tx, hypothesis) && !hasDiagnosticWording(hypothesis.summary);
+    await this.#insert(tx, { layer, title: supported ? hypothesis.summary : undefined, origin: 'hypothesis',
+      status: supported ? 'candidate' : 'unknown', confidence: supported ? hypothesis.confidence : 'unknown',
+      evidence: refs, maxExpiry: Date.parse(hypothesis.expiresAt) }, profileUse, version);
   }
 
   async #insert(tx: M1WriteTransaction, fields: {
@@ -88,11 +99,20 @@ export class UserUnderstanding {
     return item;
   }
 
-  #view(entity: ConsentedEntity) {
+  #view(tx: M1ReadTransaction, entity: ConsentedEntity): Item {
     const item = itemFrom(entity);
     if (item.expiresAt && Date.parse(item.expiresAt) <= this.now()) {
       return { itemId: item.itemId, layer: item.layer, status: 'expired', confidence: 'unknown',
         createdAt: item.createdAt, expiresAt: item.expiresAt, evidenceRefs: [] } satisfies Item;
+    }
+    const hypothesis = originOf(entity) === 'hypothesis' && item.evidenceRefs.length === 1
+      ? tx.entity(item.evidenceRefs[0])?.body.hypothesis : undefined;
+    const supported = originOf(entity) !== 'hypothesis' || (hypothesis !== undefined
+      && corroboratesHypothesis(tx, validateSchema<Hypothesis>('PsychologyHypothesis', hypothesis)));
+    if (item.status !== 'rejected' && (!supported || item.status === 'unknown' || (item.summary && !isProfileStatement(item.summary) && originOf(entity) === 'owner')
+      || (item.summary && hasDiagnosticWording(item.summary)))) {
+      const { summary: _summary, ...details } = item;
+      return { ...details, status: 'unknown', confidence: 'unknown' };
     }
     if (item.status === 'candidate' && typeof item.confidence === 'number' && originOf(entity) === 'hypothesis') {
       return { ...item, confidence: round6(item.confidence * 2 ** (-Math.max(0, this.now() - Date.parse(item.createdAt)) / lifetime[item.layer])) };
@@ -106,14 +126,13 @@ export class UserUnderstanding {
     const visible = await this.hub.authorizedEvidence(tx, entities.map(({ ref }) => ref));
     for (const entity of entities) {
       if (!visible.has(entity.ref.entityId)) continue;
-      const item = this.#view(entity);
+      const item = this.#view(tx, entity);
       const items = byLayer.get(item.layer) ?? [];
       items.push(item);
       byLayer.set(item.layer, items);
     }
-    const items = layers.flatMap((layer): Item[] => byLayer.get(layer) ?? [{
-      itemId: 'unknown-' + layer, layer, status: 'unknown', confidence: 'unknown', evidenceRefs: [], createdAt: unknownAt,
-    }]);
+    const now = this.now();
+    const items = layers.flatMap((layer): Item[] => byLayer.get(layer) ?? [unknownLayer(layer, now)]);
     return { version: tx.profileVersion(), items };
   }
 
@@ -142,16 +161,18 @@ export class UserUnderstanding {
         const target = tx.entity(id);
         if (!target || target.layer !== 'profile_item') throw missing();
         if (!(await this.hub.authorizedEvidence(tx, [target.ref])).size) throw denied();
-        const current = this.#view(target);
-        if (!current.summary || ['expired', 'rejected'].includes(current.status)) throw conflict('Profile item is no longer reviewable');
+        const current = this.#view(tx, target);
+        if (['expired', 'rejected'].includes(current.status)) throw conflict('Profile item is no longer reviewable');
         const version = input.expectedConsentVersion;
         const requestId = randomUUID();
         const occurredAt = new Date(this.now()).toISOString();
-        const event = () => this.coordinator.apply(tx, { eventId: requestId, eventType: 'ProfileReviewed', source: 'user-understanding',
+        const event = (audit?: { evidenceIds: readonly string[]; recordIds: readonly string[] }) =>
+          this.coordinator.apply(tx, { eventId: requestId, eventType: 'ProfileReviewed', source: 'user-understanding',
           occurredAt, baseVersion: tx.runtime()?.state.stateVersion ?? 0, consentVersion: version,
-          writeKind: 'governed', governanceApproved: true, change: { kind: 'mark' } });
+          writeKind: 'governed', governanceApproved: true, change: { kind: 'mark' }, ...(audit && { provenance: audit }) });
 
         if (input.action === 'confirm') {
+          if (current.status === 'unknown' || !current.summary) throw conflict('Profile item needs an explicit correction or more evidence');
           if (current.status === 'confirmed' || current.status === 'corrected') return { itemId: id, invalidated: [] };
           tx.bumpProfileVersion();
           tx.saveProfileBody(id, jsonValue({ item: { ...current, status: 'confirmed', confidence: 1 },
@@ -162,13 +183,23 @@ export class UserUnderstanding {
           return { itemId: id, invalidated: [] };
         }
         const correction = input.action === 'correct' ? profileText(input.correction) : undefined;
+        if (correction !== undefined && !isProfileStatement(correction)) throw invalid('A correction must be a definite, non-diagnostic statement');
         const evidence = await this.#sources(tx, target);
         if (!evidence.length) throw conflict('Profile item has no retained source evidence');
         const roots = [target.ref, ...(await tx.getProvenance(id)).flatMap(({ upstream }) => upstream).filter(({ kind }) => kind === 'hypothesis')];
         const ids = new Set(roots.flatMap(({ entityId }) => tx.descendants(entityId)));
         const invalidated = [...ids].flatMap((entityId) => { const row = tx.entity(entityId); return row ? [row.ref] : []; });
-        await event();
         tx.removeEntities(invalidated.map((ref) => ({ ref, requestId, forgottenAt: occurredAt })));
+        const reason = input.action === 'correct' ? 'profile-corrected' : 'profile-rejected';
+        const recordIds: string[] = [];
+        for (const anchor of evidence) {
+          const recordId = randomUUID();
+          await tx.appendProvenance({ recordId, scope, kind: 'invalidated', entity: anchor, upstream: [],
+            actor: { actorId: scope.ownerId, kind: 'user' }, occurredAt, consentVersion: version,
+            invalidation: { requestId, reason, affected: invalidated } });
+          recordIds.push(recordId);
+        }
+        await event({ evidenceIds: evidence.map(({ entityId }) => entityId), recordIds });
         if (invalidated.some(({ kind }) => kind === 'memory')) tx.rebuildMemoryIndex();
         const item = await this.#insert(tx, { layer: current.layer, title: correction, origin: 'owner',
           status: correction ? 'corrected' : 'rejected', confidence: correction ? 1 : 'unknown', evidence }, target.use, version);
@@ -176,15 +207,16 @@ export class UserUnderstanding {
       });
       const entity = tx.entity(result.itemId);
       if (!entity || !(await this.hub.authorizedEvidence(tx, [entity.ref])).size) throw missing();
-      return { item: this.#view(entity), invalidated: result.invalidated };
+      return { item: this.#view(tx, entity), invalidated: result.invalidated };
     });
     if (response.invalidated.length) await this.store.compactDeleted(scope.env);
     return response;
   }
 
   async preference(tx: M1ReadTransaction, entity: ConsentedEntity) {
-    if (entity.layer !== 'profile_item' || originOf(entity) !== 'owner') return;
-    const item = this.#view(entity);
+    if (entity.layer !== 'profile_item' || originOf(entity) !== 'owner' || entity.use.category !== 'UserProvided'
+      || !['Public', 'Personal'].includes(entity.use.sensitivity)) return;
+    const item = this.#view(tx, entity);
     if (!item.summary || !item.expiresAt || item.layer !== 'U2' || !['confirmed', 'corrected'].includes(item.status)) return;
     const use = { ...entity.use, purpose: 'role-advisory' };
     if (!(await this.consent.view(tx)).resolve(use, 'allowCharacterUse')

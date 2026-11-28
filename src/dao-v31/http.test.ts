@@ -474,6 +474,7 @@ describe('M4 authenticated user understanding', () => {
     const initial = (await (await call('/user-profile')).json()).data;
     expect(initial.items.map((item: { layer: string; status: string; confidence: string }) => [item.layer, item.status, item.confidence]))
       .toEqual(['U0', 'U1', 'U2', 'U3', 'U4'].map((layer) => [layer, 'unknown', 'unknown']));
+    expect(initial.items.every((item: { expiresAt?: string }) => item.expiresAt && Date.parse(item.expiresAt) > Date.now())).toBe(true);
     expect((await call('/consents/UserProvided', write('PUT', { ...grant, purposes: ['self-record', 'user-understanding'] }, 'profile-grant'))).status).toBe(200);
     const note = await call('/data/records', write('POST', { ...record, type: 'profile-note',
       data: { layer: 'U2', title: '我偏好简洁回复' } }, 'profile-note'));
@@ -506,7 +507,8 @@ describe('M4 authenticated user understanding', () => {
     const profiles = (await (await call('/user-profile')).json()).data;
     const item = profiles.items.find((entry: { layer: string }) => entry.layer === 'U1');
     const hypothesisId = item.evidenceRefs[0];
-    expect(item).toMatchObject({ status: 'candidate', confidence: 'unknown' });
+    expect(item).toMatchObject({ status: 'unknown', confidence: 'unknown', expiresAt: expect.any(String) });
+    expect(item.summary).toBeUndefined();
     const before = (await (await call('/state/snapshot')).json()).data;
     const reviewed = await call('/user-profile/' + item.itemId + '/review', write('POST', {
       action: 'correct', correction: '压力来自这周的一次临时变化。', expectedConsentVersion: 1,
@@ -517,6 +519,10 @@ describe('M4 authenticated user understanding', () => {
     ]));
     expect((await call('/provenance/' + hypothesisId)).status).toBe(404);
     expect((await call('/provenance/' + origin)).status).toBe(200);
+    const graph = (await (await call('/provenance/' + origin)).json()).data;
+    expect(graph.downstream).toContainEqual(expect.objectContaining({
+      kind: 'invalidated', invalidation: { requestId: expect.any(String), reason: 'profile-corrected', affected: output.invalidated },
+    }));
     expect((await call('/psychology/analyze', write('POST', { expectedConsentVersion: 1 }, 'shadow-recheck'))).status).toBe(202);
     expect((await (await call('/psychology/hypotheses')).json()).data.items).toEqual([]);
     const after = (await (await call('/state/snapshot')).json()).data;

@@ -97,7 +97,7 @@ const health = await fetch('/api/dao/health', { headers }).then((response) => re
 
 ## M4 用户画像与角色隔离联调
 
-以同一 Bearer 令牌调用 `GET /api/dao/user-profile`，或读取 `GET /api/dao/state/snapshot` 的 `userProfile`。两者使用同一服务端画像版本。空层返回 `status: "unknown"`、`confidence: "unknown"` 和空证据列表。过期条目只显示状态和日期，摘要及证据引用同时隐藏。
+以同一 Bearer 令牌调用 `GET /api/dao/user-profile`，或读取 `GET /api/dao/state/snapshot` 的 `userProfile`。两者使用同一服务端画像版本。空层和证据不足的条目返回 `status: "unknown"`、`confidence: "unknown"` 和本层有效期。空层无证据引用，证据不足的条目可保留授权引用供纠正或拒绝。过期条目隐藏摘要与证据引用。
 
 | 层 | 当前用途 | 最长有效期 |
 |---|---|---|
@@ -107,11 +107,11 @@ const health = await fetch('/api/dao/health', { headers }).then((response) => re
 | U3 | 反复出现的情境候选 | 30 天 |
 | U4 | 用户明确提供的长期取向 | 365 天 |
 
-在数据源的授权用途中加入 `user-understanding` 后，可以用 `POST /api/dao/data/records` 提交 `type: "profile-note"`，`data` 包含 `layer` 和 `title`。仍需当前授权版本以及来源的读取和上传权限。Shadow 的 U1/U3 候选另需各证据来源允许以上用途和心理推断，候选有效期受原假设有效期约束。
+在数据源的授权用途中加入 `user-understanding` 后，可以用 `POST /api/dao/data/records` 提交 `type: "profile-note"`，`data` 包含 `layer` 和 `title`。仍需当前授权版本以及来源的读取和上传权限。Shadow 的 U1/U3 候选要求所有证据来源均允许以上用途和心理推断，且至少有两条不同的直接陈述互相印证。相互矛盾、仅有转述或信息不足时保留未知。候选有效期受原假设有效期约束。
 
-向 `POST /api/dao/user-profile/{itemId}/review` 提交 `action: "confirm" | "correct" | "reject"`、最新的 `expectedConsentVersion` 和新的幂等键。纠正须提供 `correction`。纠正或拒绝时前端用返回的 `item` 替换旧条目，并按 `invalidated` 移除已失效的假设、画像和建议上下文。若原条目发生变更或超时，刷新画像再继续。命令完成后可刷新画像列表与角色状态快照。
+向 `POST /api/dao/user-profile/{itemId}/review` 提交 `action: "confirm" | "correct" | "reject"`、最新的 `expectedConsentVersion` 和新的幂等键。纠正须提供 `correction`。未知条目可提供明确纠正或拒绝。纠正或拒绝时用返回的 `item` 替换旧条目，并按 `invalidated` 移除失效的假设、画像和建议上下文。可在保留证据的溯源图中查看 R16 `invalidated` 记录及其请求 ID。若原条目变更或超时，刷新画像再继续。
 
-Advisory 默认需要来源另行授予 `role-advisory` 用途及角色使用权限。当前 Strategy Layer 只取已确认的 U2 表达偏好，将允许的短语映射为简洁或分步骤提示。用户在当前对话中明确提出的格式优先。失效的提示会中止正在使用它的回复，依赖旧提示的回复重放返回 404。角色人格、关系与情绪由各自的状态投影维护，角色自有观察可以在快照与溯源中检查。
+Advisory 需要来源另行授予 `role-advisory` 用途及角色使用权限。Strategy Layer 只消费 `UserProvided` 来源下 `Public` 或 `Personal` 的已审核 U2 表达偏好，将允许的短语映射为简洁或分步骤提示。用户当前明确要求的格式优先。失效的提示会中止在途回复，依赖旧提示的回复重放返回 404。角色人格、关系与情绪由各自的状态投影维护，角色自有观察可以在快照和溯源中检查。
 
 ## 鉴权与通用行为
 
