@@ -14,7 +14,7 @@ const scoped = (body: string) => `
   FOREIGN KEY (${scopeColumns}) REFERENCES scopes (${scopeColumns})
 `;
 
-export const SQLITE_SCHEMA_VERSION = 4;
+export const SQLITE_SCHEMA_VERSION = 5;
 export const BUSY_TIMEOUT = 5000;
 
 export function openDatabase(path: string): DatabaseSync {
@@ -191,6 +191,12 @@ export function openDatabase(path: string): DatabaseSync {
         `)});
         CREATE INDEX chat_turns_entity ON chat_turns (${scopeColumns}, entity_id);
         INSERT INTO schema_migrations VALUES (4);
+      `);
+    }
+    if (version < 5) {
+      db.exec(`
+        ALTER TABLE scopes ADD COLUMN profile_version INTEGER NOT NULL DEFAULT 0;
+        INSERT INTO schema_migrations VALUES (5);
       `);
     }
     db.exec('COMMIT');

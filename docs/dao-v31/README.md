@@ -12,7 +12,9 @@ M2a 的情绪投影、调节状态、情绪溯源以及 A/B1/B2/C/D 指标由现
 
 M2b 启用任务提交、列表、审批、取消和责任账本查询，实时进度使用 `task_status`。 [M2b 验收](V3.1-M2b.md)
 
-M3 上线治理、心理分析和对话流，共已启用 20 个 REST/SSE 操作。SQLite 健康检查的 `schemaVersion` 为 `4`，HTTP 契约保持 `3.1.0`。 [M3 验收](V3.1-M3.md)
+M3 上线治理、心理分析和对话流。 [M3 验收](V3.1-M3.md)
+
+M4 上线用户画像读取和审阅，共已启用 22 个 REST/SSE 操作。SQLite 健康检查的 `schemaVersion` 为 `5`，HTTP 契约保持 `3.1.0`。 [M4 验收](V3.1-M4.md)
 
 在项目根目录打开 PowerShell，使用 Node 22.20 或该大版本的更新补丁。设置会话签名密钥与本地所有者，再签发 15 分钟的限定作用域令牌并启动开发服务。
 
@@ -92,6 +94,24 @@ const health = await fetch('/api/dao/health', { headers }).then((response) => re
 治理动作可以独立使用。 `revoke_future_collection` 按 `sourceId`、`category`、`sensitivity` 阻止未来采集并保留授权范围内的历史读取。 `delete_collected_data` 接收 `target: { kind, entityId }`，沿溯源链删除派生内容。 `correct_inference` 提交 `target` 与 `correction`，保留来源并淘汰旧推断及其派生项。 `prohibit_character_use` 给 `target` 和其后代设置角色使用限制，继续允许所有者按原授权查看。
 
 可用 `POST /api/dao/data/records` 的 `type: "memory-note"` 保存手动记忆证据。 `data` 包含 `title`、`subject`、`slotKey`、`timeScope` 和 `value`。来源同时需要读取、上传、分析和长期记忆授权，并涵盖该数据类型。冲突时，两组候选均暂停召回。用户核实后可提交 `data.confirm: true`，让新记录取代冲突版本。记录和记忆派生在同一事务完成。用返回的 `recordId` 查询溯源树可取得记忆标识。
+
+## M4 用户画像与角色隔离联调
+
+以同一 Bearer 令牌调用 `GET /api/dao/user-profile`，或读取 `GET /api/dao/state/snapshot` 的 `userProfile`。两者使用同一服务端画像版本。空层返回 `status: "unknown"`、`confidence: "unknown"` 和空证据列表。过期条目只显示状态和日期，摘要及证据引用同时隐藏。
+
+| 层 | 当前用途 | 最长有效期 |
+|---|---|---|
+| U0 | 用户提供的事实 | 180 天 |
+| U1 | 短期情境和状态候选 | 2 天 |
+| U2 | 用户表达的偏好 | 90 天 |
+| U3 | 反复出现的情境候选 | 30 天 |
+| U4 | 用户明确提供的长期取向 | 365 天 |
+
+在数据源的授权用途中加入 `user-understanding` 后，可以用 `POST /api/dao/data/records` 提交 `type: "profile-note"`，`data` 包含 `layer` 和 `title`。仍需当前授权版本以及来源的读取和上传权限。Shadow 的 U1/U3 候选另需各证据来源允许以上用途和心理推断，候选有效期受原假设有效期约束。
+
+向 `POST /api/dao/user-profile/{itemId}/review` 提交 `action: "confirm" | "correct" | "reject"`、最新的 `expectedConsentVersion` 和新的幂等键。纠正须提供 `correction`。纠正或拒绝时前端用返回的 `item` 替换旧条目，并按 `invalidated` 移除已失效的假设、画像和建议上下文。若原条目发生变更或超时，刷新画像再继续。命令完成后可刷新画像列表与角色状态快照。
+
+Advisory 默认需要来源另行授予 `role-advisory` 用途及角色使用权限。当前 Strategy Layer 只取已确认的 U2 表达偏好，将允许的短语映射为简洁或分步骤提示。用户在当前对话中明确提出的格式优先。失效的提示会中止正在使用它的回复，依赖旧提示的回复重放返回 404。角色人格、关系与情绪由各自的状态投影维护，角色自有观察可以在快照与溯源中检查。
 
 ## 鉴权与通用行为
 

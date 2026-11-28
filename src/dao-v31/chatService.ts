@@ -8,7 +8,9 @@ import { conflict, DaoError, denied, invalid, missing } from './errors.ts';
 import { integrityHash, jsonValue } from './exactJson.ts';
 import type { IdempotencyKey } from './idempotency.ts';
 import type { M1PersistencePort, M1ReadTransaction, M1WriteTransaction } from './m1Types.ts';
-import { readRequirements } from './dataHub.ts';
+import { PersonalDataHub, readRequirements } from './dataHub.ts';
+import { observeInteraction, roleEventId } from './characterIsolation.ts';
+import type { Strategy, StrategyLayer } from './strategyLayer.ts';
 import type { ModelProvider } from './modelProvider.ts';
 import type { PsychologicalAnalyst } from './psychology.ts';
 import { selectOutputMode } from './safetyPolicy.ts';
@@ -28,7 +30,8 @@ const frameError = (error: unknown): ApiError => error instanceof DaoError
 export class ChatService {
   constructor(private readonly store: M1PersistencePort, private readonly consent: ConsentManager,
     private readonly coordinator: StateCoordinator, private readonly psychology: PsychologicalAnalyst,
-    private readonly provider: ModelProvider, private readonly now = Date.now) {}
+    private readonly provider: ModelProvider, private readonly hub: PersonalDataHub,
+    private readonly strategyLayer: StrategyLayer, private readonly now = Date.now) {}
 
   async #check(tx: M1ReadTransaction, expected: number, stage: 'pre_dispatch' | 'pre_external' | 'pre_commit') {
     const grant = await this.consent.check(tx, { scope: tx.scope, expectedVersion: expected,
@@ -39,10 +42,11 @@ export class ChatService {
     return grant;
   }
 
-  async #authorizedReplay(tx: M1ReadTransaction, entityId: string) {
-    const entity = tx.entity(entityId);
-    if (!entity || !isChatMessage(entity) || tx.characterUseBlocked(entityId)
-      || !readRequirements(await this.consent.view(tx), entity, this.now())) throw missing();
+  async #authorizedReplay(tx: M1ReadTransaction, turn: ChatTurn) {
+    const entity = tx.entity(turn.entityId);
+    if (!entity || !isChatMessage(entity) || tx.characterUseBlocked(turn.entityId)
+      || !readRequirements(await this.consent.view(tx), entity, this.now())
+      || !await this.strategyLayer.canReplay(tx, turn.advisoryContextId)) throw missing();
     return entity.body.data as unknown as ReviewedReply;
   }
 
@@ -61,7 +65,7 @@ export class ChatService {
       if (review.decision.findings.some(({ category }) => category === 'INVALID_INPUT')) throw invalid('The message is empty or contains invalid characters');
       if (previous?.status === 'completed') {
         if (previous.entityId) {
-          return { turn: previous, input: review, replay: await this.#authorizedReplay(tx, previous.entityId) };
+          return { turn: previous, input: review, replay: await this.#authorizedReplay(tx, previous) };
         }
         return { turn: previous, input: review, replay: { chunks: [] } };
       }
@@ -87,7 +91,7 @@ export class ChatService {
     if (active?.lease !== turn.lease || active.status !== 'running' || this.now() >= active.expiresAt) throw conflict('Chat turn lease expired');
   }
 
-  async #commitMessage(tx: M1WriteTransaction, turn: ChatTurn, input: Message, reply: ReviewedReply, keepInput: boolean) {
+  async #commitMessage(tx: M1WriteTransaction, turn: ChatTurn, input: Message, reply: ReviewedReply, keepInput: boolean, strategy: Strategy) {
     const grant = await this.#check(tx, turn.consentVersion, 'pre_commit');
     this.#assertLease(tx, turn);
     const proof: ProvenanceRecord = {
@@ -108,21 +112,36 @@ export class ChatService {
       if (keepInput) await write.appendProvenance({ ...proof, recordId: randomUUID(), kind: 'consumed',
         source: undefined, actor: { actorId: 'chat-service', kind: 'module' }, consumer: { kind: 'character', id: tx.scope.characterId } });
     });
+    const advisoryContextId = await this.strategyLayer.recordUse(tx, strategy.advice, turn.consentVersion);
+    let stateVersion = committed.stateVersion;
+    if (keepInput && !reply.replacement) {
+      const signal = observeInteraction(input.message);
+      const observation = await this.hub.deriveInTransaction(tx, { entityId: randomUUID(), layer: 'role_observation', actorId: 'role-interaction',
+        upstream: [proof.entity], use: chatUse, body: { signal }, consentVersion: turn.consentVersion });
+      const provenance = await tx.getProvenance(observation.entityId);
+      const role = await this.coordinator.apply(tx, { eventId: roleEventId(turn.turnId), eventType: 'RoleInteractionObserved', source: 'role-interaction',
+        occurredAt: proof.occurredAt, parentEventId: turn.turnId, turnId: turn.turnId, baseVersion: stateVersion,
+        consentVersion: turn.consentVersion, writeKind: 'exclusive', change: { kind: 'role_observed', observationId: observation.entityId, signal, rules: '1.0.0' },
+        provenance: { evidenceIds: [observation.entityId], recordIds: provenance.map(({ recordId }) => recordId) } });
+      stateVersion = role.stateVersion;
+    }
     if ((tx.runtime()?.state.counters.chatTurns ?? 0) % windowSize === 0) {
       await this.psychology.analyzeInTransaction(tx, { expectedConsentVersion: turn.consentVersion, throughSequence: committed.sequence });
     }
-    const done: ChatTurn = { ...turn, status: 'completed', stateVersion: committed.stateVersion, expiresAt: 0 };
+    const done: ChatTurn = { ...turn, status: 'completed', stateVersion, expiresAt: 0, ...(advisoryContextId && { advisoryContextId }) };
     tx.saveChatTurn(done);
     return done;
   }
 
   async serve(scope: DaoScope, input: Request, admitted: Admitted, send: Sender, signal: AbortSignal) {
     const { turn, replay, input: review } = admitted;
+    let strategy: Strategy = { style: 'neutral' };
     const guard = () => this.store.read(scope, async (tx) => {
       signal.throwIfAborted();
       if (input.turnType === 'message') {
         await this.#check(tx, turn.consentVersion, 'pre_external');
-        if (replay) await this.#authorizedReplay(tx, turn.entityId);
+        if (replay) await this.#authorizedReplay(tx, turn);
+        else await this.strategyLayer.check(tx, strategy.advice);
       } else if (await tx.getConsentVersion() !== turn.consentVersion) throw staleConsent('pre_external');
       if (!replay) this.#assertLease(tx, turn);
     });
@@ -158,31 +177,44 @@ export class ChatService {
         const modelSignal = AbortSignal.any([signal, current, controller.signal]);
         const chunks: string[] = [];
         let replacement: ReviewedReply['replacement'];
+        let monitor: NodeJS.Timeout | undefined;
+        let checking = false;
         try {
           if (review.decision.action !== 'allow') {
             const crisis = review.decision.findings.some(({ category }) => category === 'CRISIS_SUPPORT_REQUIRED');
             replacement = { text: crisis ? crisisReplacement : safeReplacement, decision: review.decision };
           } else {
+            strategy = await this.store.read(scope, (tx) => this.strategyLayer.select(tx, input.message, !review.policy.sensitiveAction));
             await guard();
+            if (strategy.advice) {
+              monitor = setInterval(() => {
+                if (checking || modelSignal.aborted) return;
+                checking = true;
+                void guard().catch((error: unknown) => controller.abort(error)).finally(() => { checking = false; });
+              }, 150);
+              monitor.unref();
+            }
             for await (const step of reviewChatOutput(this.provider.reply({ message: input.message,
-              sessionKey: JSON.stringify([scope.ownerId, scope.env, scope.characterId, scope.sessionId]) }, modelSignal), review.policy, turn.turnId)) {
+              style: strategy.style, sessionKey: JSON.stringify([scope.ownerId, scope.env, scope.characterId, scope.sessionId]) }, modelSignal), review.policy, turn.turnId)) {
               modelSignal.throwIfAborted();
               await guard();
               if (step.kind === 'replacement') { replacement = { text: safeReplacement, decision: step.decision }; break; }
               chunks.push(step.text);
               await send({ event: 'reply_delta', data: { turnId: turn.turnId, text: step.text } });
             }
+            modelSignal.throwIfAborted();
           }
           return { chunks, ...(replacement && { replacement }) } satisfies ReviewedReply;
-        } finally { controller.abort(); }
+        } finally { clearInterval(monitor); controller.abort(); }
       }, async (tx, reply) => {
         signal.throwIfAborted();
-        const final = await this.#commitMessage(tx, turn, input, reply, review.decision.action === 'allow' && !review.policy.sensitiveAction);
+        const final = await this.#commitMessage(tx, turn, input, reply, review.decision.action === 'allow' && !review.policy.sensitiveAction, strategy);
         return { reply, final };
       });
       await this.store.read(scope, async (tx) => {
         await this.#check(tx, turn.consentVersion, 'pre_commit');
-        if (tx.tombstone(turn.entityId) || tx.characterUseBlocked(turn.entityId)) throw missing();
+        if (tx.tombstone(turn.entityId) || tx.characterUseBlocked(turn.entityId)
+          || !await this.strategyLayer.canReplay(tx, final.advisoryContextId)) throw missing();
       });
       if (reply.replacement) await send(this.#replacement(turn, reply.replacement));
       await send(this.#done(final, input, reply));

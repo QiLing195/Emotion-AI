@@ -5,8 +5,9 @@ import type { HistoryEntry, M1PersistencePort, M1ReadTransaction, M1WriteTransac
 import { initialRuntime, project, validateChange } from './projection.ts';
 import { integrityHash, jsonValue } from './exactJson.ts';
 import { projectionHash } from './determinism.ts';
-import { conflict, DaoError, invalid } from './errors.ts';
+import { conflict, DaoError, denied, invalid } from './errors.ts';
 import { isIdentifier } from './sessionAuth.ts';
+import { roleEventId } from './characterIsolation.ts';
 
 export interface StateProposal {
   readonly eventId: string;
@@ -47,6 +48,11 @@ export function replayEntry(current: ReturnType<typeof project>, entry: HistoryE
     || commit.consentVersion !== event.consentVersion) throw conflict('Event log sequence or commit integrity mismatch');
   const change = (event.payload as JsonObject).change as unknown as ProjectionChange;
   checkRuntimeEvent(change, event.eventId, event.scope.env);
+  if (change?.kind === 'role_observed' && (event.source.module !== 'role-interaction'
+    || event.eventType !== 'RoleInteractionObserved' || event.provenance.evidenceIds.length !== 1
+    || event.provenance.evidenceIds[0] !== change.observationId || !event.turnId || event.eventId !== roleEventId(event.turnId))) {
+    throw conflict('Role event has no independent observation identity');
+  }
   validateChange(commit.writeKind, change);
   const next = project(current.state, change, event.sequence);
   if (next.hash !== commit.stateHash || next.state.stateVersion !== commit.stateVersion) {
@@ -98,6 +104,21 @@ export class StateCoordinator {
         && baseVersion !== current.state.stateVersion)) throw conflict('Proposal uses an incompatible state version');
     if (writeKind === 'governed' && !proposal.governanceApproved) throw conflict('Governed mutation requires explicit approval');
     if (parentEventId && !await tx.getEvent(parentEventId)) throw conflict('Parent event is unavailable in this scope');
+    if (change.kind === 'role_observed') {
+      const observed = tx.entity(change.observationId);
+      const parent = parentEventId ? await tx.getEvent(parentEventId) : null;
+      const proofs = await tx.getProvenance(change.observationId);
+      const independent = observed && parent && parent.eventType === 'ChatTurnReviewed' && parent.turnId === proposal.turnId
+        && observed.layer === 'role_observation' && observed.sequence === parent.sequence && observed.body.signal === change.signal
+        && !tx.characterUseBlocked(change.observationId) && parent.provenance.evidenceIds.length === 1
+        && proofs.some(({ actor, upstream }) => actor.actorId === 'role-interaction' && upstream.length === 1
+          && upstream[0].kind === 'event' && upstream[0].entityId === parent.provenance.evidenceIds[0]);
+      if (source !== 'role-interaction' || eventType !== 'RoleInteractionObserved' || !independent
+        || !proposal.turnId || eventId !== roleEventId(proposal.turnId)
+        || proposal.provenance?.evidenceIds.length !== 1 || proposal.provenance.evidenceIds[0] !== change.observationId) {
+        throw denied('Role projection requires its own direct interaction evidence');
+      }
+    }
 
     const sequence = current.state.sequence + 1;
     const time = new Date(now).toISOString();

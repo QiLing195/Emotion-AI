@@ -3,7 +3,7 @@ import { join, resolve } from 'node:path';
 import type { DatabaseSync, SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import { DAO_PROJECTION_VERSION } from '../contracts/dao-v31/index.ts';
 import type {
-  AgentAccountabilityLedger, CommitRecord, DaoEnv, DaoOperationId, DaoScope, DaoStreamFrames, DataConsent,
+  AgentAccountabilityLedger, CommitRecord, DaoEnv, DaoOperationId, DaoScope, DaoStreamFrames, DataConsent, JsonObject,
   IdempotencyResult, ProjectionCheckpoint, ProvenanceRecord, SystemEvent, TaskRecord, TaskStatus,
 } from '../contracts/dao-v31/index.ts';
 import type {
@@ -261,6 +261,20 @@ class ScopedTransaction implements M1WriteTransaction {
     return this.#oneBody<ChatTurn>(`SELECT body FROM chat_turns WHERE ${filter} AND request_key = ?`, key);
   }
 
+  profileVersion() {
+    return Number(this.#one(`SELECT profile_version FROM scopes WHERE ${filter}`)?.profile_version ?? 0);
+  }
+
+  bumpProfileVersion(minimum = 0) {
+    this.#writeStatement(`UPDATE scopes SET profile_version = MAX(profile_version + 1, ?) WHERE ${filter}`)
+      .run(minimum, ...this.#keys);
+  }
+
+  saveProfileBody(id: string, body: JsonObject) {
+    this.#writeStatement(`UPDATE entities SET body = json_set(body, '$.body', json(?))
+      WHERE ${filter} AND entity_id = ? AND layer = 'profile_item'`).run(JSON.stringify(body), ...this.#keys, id);
+  }
+
   saveChatTurn(turn: ChatTurn) {
     const id = turn.entityId || turn.turnId;
     this.#run(`INSERT INTO chat_turns (${scopeColumns}, request_key, entity_id, body) VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -346,17 +360,20 @@ class ScopedTransaction implements M1WriteTransaction {
   }
 
   removeEntities(tombstones: readonly Tombstone[]) {
+    let profileChanged = false;
     for (const marker of tombstones) {
       const id = marker.ref.entityId;
-      const wasMemory = this.entity(id)?.layer === 'memory';
+      const layer = this.entity(id)?.layer;
+      profileChanged ||= layer === 'profile_item' || layer === 'role_context';
       this.#run(`INSERT INTO tombstones (${scopeColumns}, entity_id, body) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT (${scopeColumns}, entity_id) DO NOTHING`, id, JSON.stringify(marker));
       this.#writeStatement('DELETE FROM memory_search WHERE scope_id = ? AND entity_id = ?').run(JSON.stringify(this.#keys), id);
       this.#run(`UPDATE chat_turns SET body = json_set(body, '$.status', 'forgotten', '$.fingerprint', '', '$.lease', '', '$.expiresAt', 0)
         WHERE ${filter} AND entity_id = ?`, id);
       this.#run(`DELETE FROM entities WHERE ${filter} AND entity_id = ?`, id);
-      if (wasMemory) this.#incrementMemoryVersion();
+      if (layer === 'memory') this.#incrementMemoryVersion();
     }
+    if (profileChanged) this.bumpProfileVersion();
   }
 
   rebuildMemoryIndex() {

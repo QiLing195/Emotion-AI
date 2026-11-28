@@ -87,15 +87,18 @@ describe('M2a runtime, replay and track acceptance', () => {
           DROP TABLE track_metrics;
           DROP TABLE memory_terms;
           ALTER TABLE scopes DROP COLUMN memory_version;
-          DELETE FROM schema_migrations WHERE version IN (2, 3, 4);
+          ALTER TABLE scopes DROP COLUMN profile_version;
+          DELETE FROM schema_migrations WHERE version IN (2, 3, 4, 5);
         `);
       } finally { disk.close(); }
       const reopened = createDaoRouter({ secret, ownerId: scope.ownerId, directory: fixture.temp.directory, now: fixture.now });
       try {
-        expect((await reopened.store.health('prod')).schemaVersion).toBe(4);
+        expect((await reopened.store.health('prod')).schemaVersion).toBe(5);
         expect(await new StateCoordinator(reopened.store).replay(scope)).toEqual(old);
-        const result = await reopened.runtime.retrieval.quick(scope, { text: '', tags: ['PRIOR'] }, 1000);
-        expect(result.hits[0]?.entity.ref.entityId).toBe('m1-memory');
+        await expect.poll(async () => {
+          const result = await reopened.runtime.retrieval.quick(scope, { text: '', tags: ['PRIOR'] }, 1000);
+          return result.hits[0]?.entity.ref.entityId;
+        }, { timeout: 4000 }).toBe('m1-memory');
       } finally { await reopened.close(); }
     } finally { await fixture.finish(); }
   });

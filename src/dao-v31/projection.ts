@@ -4,6 +4,7 @@ import { isIdentifier } from './sessionAuth.ts';
 import { invalid, conflict } from './errors.ts';
 import type { WriteKind } from '../contracts/dao-v31/index.ts';
 import { initialEmotion, projectEmotion, validateEmotionCommand } from './emotionModel.ts';
+import { initialPersona, initialRoleRelationship, projectRoleObservation, validateRoleInteraction } from './characterIsolation.ts';
 
 export const initialProjection: RuntimeProjection = {
   sequence: 0, stateVersion: 0, counters: {}, derived: {}, slots: {},
@@ -18,6 +19,11 @@ const compatible: Record<WriteKind, ProjectionChange['kind']> = {
 };
 
 export function validateChange(kind: WriteKind, change: ProjectionChange) {
+  if (change.kind === 'role_observed') {
+    if (kind !== 'exclusive') throw invalid('Role observations require ordered exclusive writes');
+    validateRoleInteraction(change);
+    return;
+  }
   if (change.kind === 'emotion' || change.kind === 'settle') {
     if (kind !== 'exclusive') throw invalid('Emotion and time changes require ordered exclusive writes');
     validateEmotionCommand(change);
@@ -47,7 +53,7 @@ export function validateChange(kind: WriteKind, change: ProjectionChange) {
 
 /** Projection depends only on the previous state, the persisted change, and sequence. */
 export function project(previous: RuntimeProjection, change: ProjectionChange, sequence: number): RuntimeRecord {
-  let { counters, derived, slots, emotion } = previous;
+  let { counters, derived, slots, emotion, personality, relationship } = previous;
   switch (change.kind) {
     case 'increment': {
       const next = count(counters, change.key) + change.amount;
@@ -83,11 +89,15 @@ export function project(previous: RuntimeProjection, change: ProjectionChange, s
       break;
     case 'mark':
       break;
+    case 'role_observed':
+      ({ personality, relationship } = projectRoleObservation(personality ?? initialPersona, relationship ?? initialRoleRelationship, change));
+      break;
     case 'emotion':
     case 'settle':
       emotion = projectEmotion(emotion ?? initialEmotion, change);
       break;
   }
-  const state = { sequence, stateVersion: previous.stateVersion + 1, counters, derived, slots, ...(emotion && { emotion }) };
+  const state = { sequence, stateVersion: previous.stateVersion + 1, counters, derived, slots,
+    ...(emotion && { emotion }), ...(personality && { personality }), ...(relationship && { relationship }) };
   return { state, hash: projectionHash(state) };
 }

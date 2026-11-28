@@ -14,7 +14,7 @@ export function isChatMessage(entity: Pick<ConsentedEntity, 'layer' | 'body' | '
 export type ChatTurn = Readonly<{
   key: string; fingerprint: string; turnId: string; entityId: string; consentVersion: number;
   lease: string; expiresAt: number; status: 'running' | 'retryable' | 'completed' | 'forgotten';
-  mode: OutputMode; stateVersion?: number;
+  mode: OutputMode; stateVersion?: number; advisoryContextId?: string;
 }>;
 export type ReviewedReply = Readonly<{ chunks: readonly string[]; replacement?: { text: string; decision: SafetyDecision } }>;
 export type ChatFrame = { [K in keyof DaoChatFrames]: { event: K; data: DaoChatFrames[K]['data'] } }[keyof DaoChatFrames];

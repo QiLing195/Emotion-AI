@@ -71,7 +71,8 @@ export function hypothesisFrom(entity: ConsentedEntity, now: number): Hypothesis
 
 export class PsychologicalAnalyst {
   constructor(private readonly store: M1PersistencePort, private readonly hub: PersonalDataHub,
-    private readonly consent: ConsentManager, private readonly now = Date.now) {}
+    private readonly consent: ConsentManager, private readonly now = Date.now,
+    private readonly onCandidate?: (tx: M1WriteTransaction, candidate: Hypothesis, use: ConsentedEntity['use'], version: number) => Promise<void>) {}
 
   analyze(scope: DaoScope, input: Window, key?: IdempotencyKey) {
     return this.store.write(scope, async (tx) => {
@@ -133,6 +134,7 @@ export class PsychologicalAnalyst {
       };
       validateSchema<Hypothesis>('PsychologyHypothesis', hypothesis);
       tx.sealHypothesis(id, hypothesis);
+      await this.onCandidate?.(tx, hypothesis, use, version);
       tx.enqueue({ event: 'shadow_psychology', entityId: id });
     }
   }

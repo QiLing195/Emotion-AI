@@ -1,12 +1,14 @@
 import { DaoError, invalid } from './errors.ts';
+import type { ReplyStyle } from './strategyLayer.ts';
 
 export interface ModelProvider {
-  reply(input: { readonly message: string; readonly sessionKey: string }, signal: AbortSignal): AsyncIterable<string>;
+  reply(input: { readonly message: string; readonly sessionKey: string; readonly style?: ReplyStyle }, signal: AbortSignal): AsyncIterable<string>;
 }
 
 const endpoint = 'https://api.deepseek.com/chat/completions';
 const system = '你是道·AI 伴侣。请用用户的语言，简明、温和地回应当前消息。维护用户自主性和边界。' +
   '请以 AI 身份表述，只使用当前用户消息中的事实。避免诊断、虚构共同经历、提供危险指导或声称已操作外部工具。';
+const hints: Record<ReplyStyle, string> = { neutral: '', concise: ' 优先使用简短回复。', step_by_step: ' 适合说明时，优先按步骤组织回答。' };
 const budgetWindow = 60 * 60_000;
 const outputBudget = 600;
 const sessionBudget = 120_000;
@@ -60,11 +62,12 @@ export class DeepSeekModelProvider implements ModelProvider {
 
   constructor(private readonly request: typeof fetch = fetch, private readonly now = Date.now) {}
 
-  async *reply(input: { message: string; sessionKey: string }, signal: AbortSignal) {
+  async *reply(input: { message: string; sessionKey: string; style?: ReplyStyle }, signal: AbortSignal) {
     const key = process.env.DEEPSEEK_API_KEY?.trim();
     const now = this.now();
     if (!key || this.#active >= 4 || now < this.#openUntil) throw unavailable();
-    const cost = Buffer.byteLength(input.message + system, 'utf8') + outputBudget;
+    const instruction = system + hints[input.style ?? 'neutral'];
+    const cost = Buffer.byteLength(input.message + instruction, 'utf8') + outputBudget;
     if (cost > 24_000) throw invalid('Chat input exceeds the model budget');
     for (const [id, usage] of this.#usage) if (now >= usage.resetsAt) this.#usage.delete(id);
     const balance = this.#usage.get(input.sessionKey) ?? { used: 0, resetsAt: now + budgetWindow };
@@ -80,7 +83,7 @@ export class DeepSeekModelProvider implements ModelProvider {
         headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json', Accept: 'text/event-stream' },
         signal: AbortSignal.any([signal, stop.signal, AbortSignal.timeout(15_000)]), body: JSON.stringify({
           model: 'deepseek-flash', stream: true, max_tokens: outputBudget, thinking: { type: 'disabled' },
-          messages: [{ role: 'system', content: system }, { role: 'user', content: input.message }],
+          messages: [{ role: 'system', content: instruction }, { role: 'user', content: input.message }],
         }) });
       if (!response.ok || !response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
         await response.body?.cancel().catch(() => {});

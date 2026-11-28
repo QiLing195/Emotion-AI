@@ -18,11 +18,13 @@ import { isChatMessage } from './chatTypes.ts';
 
 export const layerKinds: Record<DataLayer, EntityRef['kind']> = {
   raw_event: 'event', observation: 'observation', pattern: 'pattern', hypothesis: 'hypothesis', memory: 'memory', insight: 'insight',
+  profile_item: 'profile_item', role_context: 'role_context', role_observation: 'observation',
 };
 
 const permissions: Record<DataLayer, ConsentDimension> = {
   raw_event: 'allowRead', observation: 'allowAnalysis', pattern: 'allowAnalysis',
   hypothesis: 'allowPsychologicalInference', memory: 'allowLongTermMemory', insight: 'allowAnalysis',
+  profile_item: 'allowRead', role_context: 'allowCharacterUse', role_observation: 'allowCharacterUse',
 };
 
 const order = Object.keys(layerKinds) as DataLayer[];
@@ -57,7 +59,8 @@ function dataUse(use: DataUse): DataUse {
 }
 
 export function readRequirements(view: ConsentView, entity: ConsentedEntity, now: number) {
-  const grant = view.resolve(entity.use, permissions[entity.layer]);
+  const permission = entity.layer === 'profile_item' && entity.body.origin === 'hypothesis' ? 'allowPsychologicalInference' : permissions[entity.layer];
+  const grant = view.resolve(entity.use, permission);
   if (!grant) return false;
   const days = entity.layer === 'raw_event' ? grant.retentionPolicy.rawDataRetentionDays : grant.retentionPolicy.derivedDataRetentionDays;
   return days === undefined || now - Date.parse(entity.occurredAt) < days * DAY;
@@ -73,8 +76,23 @@ export function psychologicalEvidenceUse(entity: ConsentedEntity): DataUse {
   return isChatMessage(entity) ? { ...entity.use, purpose: 'shadow-analysis' } : entity.use;
 }
 
-function admitsPsychologyParent(view: ConsentView, child: ConsentedEntity, parent: ConsentedEntity | undefined | null) {
-  return child.body.hypothesis === undefined || Boolean(parent && view.resolve(psychologicalEvidenceUse(parent), 'allowPsychologicalInference'));
+function admitsDerivedParent(view: ConsentView, child: ConsentedEntity, parentId: string,
+  get: (id: string) => ConsentedEntity | undefined | null) {
+  if (child.body.hypothesis !== undefined) {
+    const parent = get(parentId);
+    return Boolean(parent && view.resolve(psychologicalEvidenceUse(parent), 'allowPsychologicalInference'));
+  }
+  if (child.layer === 'profile_item' && child.body.origin === 'hypothesis') {
+    const hypothesis = get(parentId)?.body.hypothesis;
+    if (!hypothesis || typeof hypothesis !== 'object' || Array.isArray(hypothesis)
+      || !('evidenceRefs' in hypothesis) || !Array.isArray(hypothesis.evidenceRefs)
+      || !('counterEvidenceRefs' in hypothesis) || !Array.isArray(hypothesis.counterEvidenceRefs)) return false;
+    return [...hypothesis.evidenceRefs, ...hypothesis.counterEvidenceRefs].every((id) => {
+      const evidence = typeof id === 'string' ? get(id) : null;
+      return evidence && view.resolve({ ...evidence.use, purpose: 'user-understanding' }, 'allowPsychologicalInference');
+    });
+  }
+  return true;
 }
 
 export function visibleEntities(entities: readonly ConsentedEntity[], proofs: readonly ProvenanceRecord[], view: ConsentView, now: number) {
@@ -91,7 +109,7 @@ export function visibleEntities(entities: readonly ConsentedEntity[], proofs: re
     const entity = byId.get(id);
     memo.set(id, false);
     if (!entity || !readRequirements(view, entity, now) || !availableMemory(entity)
-      || !(parents.get(id) ?? []).every((id) => admitsPsychologyParent(view, entity, byId.get(id)) && allowed(id))) return false;
+      || !(parents.get(id) ?? []).every((id) => admitsDerivedParent(view, entity, id, (key) => byId.get(key)) && allowed(id))) return false;
     memo.set(id, true);
     return true;
   };
@@ -136,7 +154,7 @@ export class PersonalDataHub {
       if (!item || item.ref.kind !== ref.kind || !readRequirements(view, item, now) || !availableMemory(item)
         || (use === 'allowCharacterUse' && (tx.characterUseBlocked(ref.entityId) || item.body.hypothesis !== undefined))) return false;
       for (const proof of await tx.getProvenance(ref.entityId)) {
-        for (const parent of proof.upstream) if (!admitsPsychologyParent(view, item, tx.entity(parent.entityId)) || !await permits(parent)) return false;
+        for (const parent of proof.upstream) if (!admitsDerivedParent(view, item, parent.entityId, (id) => tx.entity(id)) || !await permits(parent)) return false;
       }
       available.set(key, true);
       return true;
@@ -226,6 +244,11 @@ export class PersonalDataHub {
     const dependencies = input.upstream.map((ref) => ({ ref, entity: tx.entity(ref.entityId) }));
     if (dependencies.some(({ ref, entity }) => !entity || entity.ref.kind !== ref.kind
       || order.indexOf(entity.layer) >= order.indexOf(input.layer))) throw conflict('Derived evidence is missing, forgotten or out of order');
+    if (input.layer === 'role_observation' && (input.actorId !== 'role-interaction'
+      || dependencies.length !== 1 || !isChatMessage(dependencies[0].entity!))) throw denied('Role observation requires a direct chat turn');
+    if (input.layer === 'role_context' && (input.actorId !== 'advisory-strategy'
+      || dependencies.length !== 1 || dependencies[0].entity?.layer !== 'profile_item')) throw denied('Advisory context requires a reviewed profile use');
+    if (input.layer === 'profile_item' && input.actorId !== 'user-understanding') throw denied('Profile items must pass user understanding review');
     const active = await this.authorizedEvidence(tx, input.upstream);
     if (dependencies.some(({ ref }) => !active.has(ref.entityId))) throw denied('Upstream evidence is not authorized');
     const ref: EntityRef = { kind: layerKinds[input.layer], entityId: input.entityId };
@@ -236,8 +259,8 @@ export class PersonalDataHub {
       ...(input.versions && { versions: input.versions }),
       consentId: grant.consentId, consentVersion: input.consentVersion, occurredAt,
     };
-    if (input.shadow) {
-      if (input.layer !== 'hypothesis') throw invalid('Shadow writes are limited to hypotheses');
+    if (input.shadow || input.layer === 'profile_item' || input.layer === 'role_context' || input.layer === 'role_observation') {
+      if (input.shadow && input.layer !== 'hypothesis') throw invalid('Shadow writes are limited to hypotheses');
       const newest = Math.max(...dependencies.map(({ entity }) => entity!.sequence));
       tx.insertEntity({ ref, layer: input.layer, use, body: input.body, occurredAt, sequence: newest });
       await tx.appendProvenance(proof);

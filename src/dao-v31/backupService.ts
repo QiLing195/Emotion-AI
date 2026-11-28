@@ -20,6 +20,8 @@ import { validateSchema } from './validation.ts';
 import { appraisalInput } from './appraisal.ts';
 import type { AppraisalInput } from './appraisal.ts';
 import { isChatMessage } from './chatTypes.ts';
+import { interactionSignals } from './characterIsolation.ts';
+import type { InteractionSignal } from './characterIsolation.ts';
 
 const BACKUP_VERSION = '1.0.0';
 const MAX_BACKUP_BYTES = 7 * 1024 * 1024;
@@ -100,6 +102,20 @@ function entityFrom(value: unknown): ConsentedEntity {
   if (layer === 'observation' && (typeof data.body.summary !== 'string' || !data.body.summary.length || data.body.summary.length > 16000)) {
     throw invalid('Invalid backup observation');
   }
+  if (layer === 'profile_item') {
+    const profile = row(data.body, ['item', 'origin'], ['revision']);
+    const item = validateSchema<DaoResponseData<'getUserProfile'>['items'][number]>('ProfileItem', profile.item);
+    if (item.itemId !== ref.entityId || (profile.origin !== 'owner' && profile.origin !== 'hypothesis')) throw invalid('Invalid backup profile item');
+    if (profile.revision !== undefined) counter(profile.revision, 1);
+  }
+  if (layer === 'role_context') {
+    const context = row(data.body, ['style', 'expiresAt']);
+    if (context.style !== 'concise' && context.style !== 'step_by_step') throw invalid('Invalid backup advisory context');
+    counter(context.expiresAt, 1);
+  }
+  if (layer === 'role_observation' && !interactionSignals.includes(row(data.body, ['signal']).signal as InteractionSignal)) {
+    throw invalid('Invalid backup role observation');
+  }
   return { ref, layer, use, body: data.body, occurredAt: time(data.occurredAt), sequence: counter(data.sequence, 1) };
 }
 
@@ -118,7 +134,7 @@ function memoryMetadata(entity: ConsentedEntity): MemoryGovernanceEntry | undefi
 
 function changeShape(event: SystemEvent) {
   const change = row(row(event.payload, ['change']).change, ['kind'], ['key', 'amount', 'inputs', 'value', 'keys',
-    'decrement', 'manualRecords', 'eventId', 'appraisal', 'relationshipSignal', 'rules', 'env', 'clock']);
+    'decrement', 'manualRecords', 'eventId', 'appraisal', 'relationshipSignal', 'rules', 'env', 'clock', 'observationId', 'signal']);
   switch (change.kind) {
     case 'increment': row(change, ['kind', 'key', 'amount']); break;
     case 'sum': row(change, ['kind', 'key', 'inputs']); if (!Array.isArray(change.inputs)) throw invalid('Invalid backup projection'); break;
@@ -130,6 +146,7 @@ function changeShape(event: SystemEvent) {
       break;
     case 'mark': row(change, ['kind']); break;
     case 'restore': row(change, ['kind', 'manualRecords']); break;
+    case 'role_observed': row(change, ['kind', 'observationId', 'signal', 'rules']); break;
     case 'emotion': {
       row(change, ['kind', 'eventId', 'appraisal', 'relationshipSignal', 'rules']);
       if (!exactEqual(change.appraisal, appraisalInput(change.appraisal as unknown as AppraisalInput))) throw invalid('Invalid backup appraisal fields');
@@ -305,8 +322,8 @@ export class BackupService {
           await this.#restoreData(tx, archive);
           restoredVersion = runtime.state.stateVersion;
         } else {
-          if (archive.history.some(({ event }) => event.eventType === 'TimeSettled' || event.eventType === 'RoleAppraisalApplied')) {
-            throw conflict('Emotion and clock history require a matching committed prefix');
+          if (archive.history.some(({ event }) => ['TimeSettled', 'RoleAppraisalApplied', 'RoleInteractionObserved'].includes(event.eventType))) {
+            throw conflict('Role and clock history require a matching committed prefix');
           }
           if (tx.entities().length || tx.tombstones().length
               || !history.every(({ event }) => event.eventType === 'ConsentUpdated' || event.eventType === 'ConsentRevoked')) {
@@ -329,16 +346,19 @@ export class BackupService {
 
   async #restoreData(tx: M1WriteTransaction, archive: Archive, rebaseTo?: number) {
     for (const marker of archive.tombstones) tx.removeEntities([marker]);
+    let profileRevision = 0;
     for (const entity of archive.entities) {
       const current = tx.entity(entity.ref.entityId);
       const next = { ...entity, sequence: rebaseTo ?? entity.sequence };
       if (current && !exactEqual(current, next)) throw conflict('Backup would change an existing entity');
       if (!current) {
         tx.insertEntity(next);
+        if (next.layer === 'profile_item') profileRevision = Math.max(profileRevision, Number(next.body.revision ?? 1));
         const memory = memoryMetadata(entity);
         if (memory) tx.saveGovernedMemory(memory);
       }
     }
+    if (profileRevision) tx.bumpProfileVersion(profileRevision);
     const proofs = new Map(tx.lineage().map((proof) => [proof.recordId, proof]));
     for (const proof of archive.lineage) {
       const prior = proofs.get(proof.recordId);

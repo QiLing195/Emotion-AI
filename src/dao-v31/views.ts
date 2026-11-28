@@ -5,6 +5,7 @@ import { initialRuntime } from './projection.ts';
 import { eventView, PersonalDataHub } from './dataHub.ts';
 import { initialEmotion } from './emotionModel.ts';
 import { emptyTrack, tracks } from './trackTypes.ts';
+import { initialPersona, initialRoleRelationship } from './characterIsolation.ts';
 
 export class DaoViews {
   readonly #store: M1PersistencePort;
@@ -12,7 +13,8 @@ export class DaoViews {
   readonly #taskView?: (tx: M1ReadTransaction, task: TaskRecord) => Promise<TaskRecord>;
 
   constructor(store: M1PersistencePort, hub: PersonalDataHub, taskView?: (tx: M1ReadTransaction, task: TaskRecord) => Promise<TaskRecord>,
-    private readonly hypothesisView?: (tx: M1ReadTransaction, id: string, visible: ReadonlySet<string>) => Promise<DaoStreamFrames['shadow_psychology']['data'] | null>) {
+    private readonly hypothesisView?: (tx: M1ReadTransaction, id: string, visible: ReadonlySet<string>) => Promise<DaoStreamFrames['shadow_psychology']['data'] | null>,
+    private readonly profileView?: (tx: M1ReadTransaction) => Promise<DaoResponseData<'getUserProfile'>>) {
     this.#store = store;
     this.#hub = hub;
     this.#taskView = taskView;
@@ -24,12 +26,13 @@ export class DaoViews {
       const emotion = state.emotion ?? initialEmotion;
       const metrics = new Map(tx.trackMetrics().map((metric) => [metric.track, metric]));
       const latest = emotion.provenance;
-      const evidence = latest ? (await this.#hub.visible(tx)).entities : new Set<string>();
+      const personality = state.personality ?? initialPersona;
+      const evidence = latest || personality.interactionObservationIds.length ? (await this.#hub.visible(tx)).entities : new Set<string>();
       const data: DaoResponseData<'getStateSnapshot'> = {
         scope, sequence: state.sequence, stateVersion: state.stateVersion, stateHash: hash,
-        userProfile: { version: 0, items: [] },
-        characterPersonality: { version: 0, constitutionId: 'baseline', traits: {}, interactionObservationIds: [] },
-        relationshipState: { version: 0, affinity: 0, trust: 0 },
+        userProfile: await this.profileView?.(tx) ?? { version: 0, items: [] },
+        characterPersonality: { ...personality, interactionObservationIds: personality.interactionObservationIds.filter((id) => evidence.has(id)) },
+        relationshipState: state.relationship ?? initialRoleRelationship,
         characterEmotion: {
           version: emotion.version, valence: emotion.valence, arousal: emotion.arousal, A: emotion.yi.A, B: emotion.yi.B,
           layers: { ...emotion.basic, ...emotion.cognitive, ...emotion.relationship },

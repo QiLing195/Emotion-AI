@@ -28,6 +28,8 @@ import { DeepSeekModelProvider } from './modelProvider.ts';
 import type { ModelProvider } from './modelProvider.ts';
 import { PsychologicalAnalyst } from './psychology.ts';
 import { MemoryGovernance, ownerMemoryNote } from './memoryGovernance.ts';
+import { UserUnderstanding, ownerProfileNote } from './userUnderstanding.ts';
+import { StrategyLayer } from './strategyLayer.ts';
 
 export interface DaoRouterOptions {
   readonly secret: string;
@@ -80,11 +82,14 @@ export function createDaoRouter(options: DaoRouterOptions) {
   const hub = new PersonalDataHub(store, consent, coordinator, now);
   const tasks = createTaskRuntime(store, consent, { now, automatic: options.autoRunTasks, pollMs: options.taskPollMs });
   const gateway = tasks.gateway;
-  const psychology = new PsychologicalAnalyst(store, hub, consent, now);
+  const understanding = new UserUnderstanding(store, hub, consent, coordinator, now);
+  const strategy = new StrategyLayer(hub, understanding, now);
+  const psychology = new PsychologicalAnalyst(store, hub, consent, now,
+    (tx, candidate, use, version) => understanding.addHypothesis(tx, candidate, use, version));
   const memory = new MemoryGovernance(store, hub, consent, now);
-  const chat = new ChatService(store, consent, coordinator, psychology, options.modelProvider ?? new DeepSeekModelProvider(fetch, now), now);
+  const chat = new ChatService(store, consent, coordinator, psychology, options.modelProvider ?? new DeepSeekModelProvider(fetch, now), hub, strategy, now);
   const views = new DaoViews(store, hub, (tx, task) => gateway.publicView(tx, task),
-    (tx, id, visible) => psychology.view(tx, id, visible));
+    (tx, id, visible) => psychology.view(tx, id, visible), (tx) => understanding.view(tx));
   const cursors = new DaoCursors(options.secret);
   const backups = new BackupService(store, consent, coordinator, now);
   const memoryWorker = new MemoryWorker(options.directory);
@@ -143,9 +148,13 @@ export function createDaoRouter(options: DaoRouterOptions) {
   router.post('/data/records', async (req, res) => {
     const input = bodyFor('createDataRecord', req.body);
     const note = input.type === 'memory-note' ? ownerMemoryNote(input.data) : undefined;
+    const profile = input.type === 'profile-note' ? ownerProfileNote(input.data) : undefined;
     const result = await hub.ingest(context(req).scope, input, writeKey(req, 'createDataRecord', '/data/records', input),
-      note && ((tx, collected, use) => memory.rememberInTransaction(tx, { ...note, use,
-        expectedConsentVersion: input.expectedConsentVersion, evidence: [{ kind: 'event', entityId: collected.recordId }] })));
+      note || profile ? async (tx, collected, use) => {
+        const ref = { kind: 'event', entityId: collected.recordId } as const;
+        if (note) await memory.rememberInTransaction(tx, { ...note, use, expectedConsentVersion: input.expectedConsentVersion, evidence: [ref] });
+        if (profile) await understanding.addNote(tx, profile.layer, profile.title, { ref, use }, input.expectedConsentVersion);
+      } : undefined);
     await success(req, res, 201, result);
   });
 
@@ -228,6 +237,19 @@ export function createDaoRouter(options: DaoRouterOptions) {
     const input = bodyFor('analyzePsychology', req.body);
     const result = await psychology.analyze(context(req).scope, input, writeKey(req, 'analyzePsychology', '/psychology/analyze', input));
     await success(req, res, 202, result);
+  });
+
+  router.get('/user-profile', async (req, res) => {
+    const { data, version } = await understanding.get(context(req).scope);
+    await success(req, res, 200, data, version);
+  });
+
+  router.post('/user-profile/:itemId/review', async (req, res) => {
+    const { itemId } = paramsFor('reviewProfileItem', req.params);
+    const body = bodyFor('reviewProfileItem', req.body);
+    const result = await understanding.review(context(req).scope, itemId, body,
+      writeKey(req, 'reviewProfileItem', '/user-profile/' + itemId + '/review', body));
+    await success(req, res, 200, result, body.expectedConsentVersion);
   });
 
   router.post('/chat/reply', async (req, res) => {
