@@ -1,0 +1,41 @@
+# 道·AI V3.1 腾讯云 4C8G systemd 服务模板
+# 安装步骤：
+# 1. 创建运行用户与数据目录：
+#    sudo useradd -r -s /usr/sbin/nologin daoai || true
+#    sudo mkdir -p /var/lib/dao-ai/db /etc/dao-ai
+#    sudo chown -R daoai:daoai /var/lib/dao-ai
+# 2. 创建私有环境变量文件 /etc/dao-ai/dao.env（权限 600）：
+#    NODE_ENV=production
+#    PORT=3000
+#    DAO_OWNER_ID=your-owner-id
+#    DAO_SESSION_SECRET=<使用 node -p "require('node:crypto').randomBytes(32).toString('hex')" 生成>
+#    DAO_DB_DIR=/var/lib/dao-ai/db
+#    DEEPSEEK_API_KEY=<你的 DeepSeek API Key>
+# 3. 复制本文件至 /etc/systemd/system/dao-ai.service 并启用：
+#    sudo systemctl daemon-reload
+#    sudo systemctl enable --now dao-ai
+
+[Unit]
+Description=Dao-AI V3.1 Personal AI Server & Web Console
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=daoai
+Group=daoai
+WorkingDirectory=/opt/emotion-ai
+EnvironmentFile=/etc/dao-ai/dao.env
+ExecStart=/usr/bin/node --import tsx server.ts
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dao-ai/db
+# 4C8G 主机下为 SQLite WAL + Node 22 + B1 工作线程预留合理上限，防止异常膨胀
+MemoryMax=4G
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

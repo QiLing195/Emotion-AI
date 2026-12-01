@@ -2,11 +2,14 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   BookOpen,
+  Brain,
   Cloud,
   CloudUpload,
   Compass,
   Download,
+  FlaskConical,
   GitBranch,
+  ListChecks,
   Loader2,
   LogIn,
   LogOut,
@@ -15,10 +18,14 @@ import {
   Plus,
   RotateCcw,
   Save,
+  Server,
   Settings,
+  ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Table2,
   Upload,
+  UserRound,
   X,
 } from 'lucide-react';
 import { auth, signInWithGoogle, signOutUser } from './firebase';
@@ -63,7 +70,35 @@ import {
   DEFAULT_APP_SETTINGS,
   SettingsView,
 } from './components/SettingsView';
+import {
+  DaoV31Console,
+  type DaoDevViewId,
+  type DaoUserViewId,
+} from './components/dao/DaoV31Console';
+import { PersonaAvatar } from './components/dao/user/personaVisuals';
+import {
+  AFFINITY_STAGE_PRESETS,
+  DEFAULT_INITIAL_AFFINITY,
+  calculateTurnAffinityDelta,
+  clampAffinityScore,
+  getAffinityTheme,
+  loadAffinityStore,
+  resolveAffinityStage,
+  saveAffinityStore,
+  type AffinityStageInfo,
+  type AffinityStoreMap,
+} from './components/dao/user/affinityTheme';
+import {
+  loadActivePersonaId,
+  loadPersonaProfiles,
+  saveActivePersonaId,
+  savePersonaProfiles,
+  type ChatPersonaProfile,
+} from './data/personaProfiles';
+import type { DaoEnv } from './services/daoV31Types';
 
+type WorkspaceRole = 'user' | 'developer';
+type DeveloperSection = 'v31' | 'legacy';
 type WorkspaceView = 'chat' | 'map' | 'log' | 'lexicon' | 'dual-loop' | 'settings';
 
 const STORAGE_KEY = 'emotion_ai_annotations_zh_v1';
@@ -150,8 +185,113 @@ function downloadFile(content: string, filename: string, mimeType: string) {
 }
 
 export default function App() {
+  const [workspaceRole, setWorkspaceRole] = useState<WorkspaceRole>('user');
+  const [userView, setUserView] = useState<DaoUserViewId>('user-chat');
+  const [devSection, setDevSection] = useState<DeveloperSection>('v31');
+  const [daoView, setDaoView] = useState<DaoDevViewId>('companion');
+  const [daoScopeModalOpen, setDaoScopeModalOpen] = useState(false);
+
+  const [personas, setPersonas] = useState<ChatPersonaProfile[]>(loadPersonaProfiles);
+  const [activePersonaId, setActivePersonaId] = useState<string>(() =>
+    loadActivePersonaId(loadPersonaProfiles())
+  );
+  const [affinityStore, setAffinityStore] = useState<AffinityStoreMap>(loadAffinityStore);
+  const [previewAffinityOverride, setPreviewAffinityOverride] = useState<number | null>(
+    null
+  );
+
+  const [daoSummary, setDaoSummary] = useState<{
+    mode: 'sandbox' | 'live';
+    env: DaoEnv;
+    consentVersion: number;
+    streamState: 'connecting' | 'open' | 'closed' | 'error';
+    pendingTasks: number;
+    pendingReviews: number;
+  }>({
+    mode: 'sandbox',
+    env: 'prod',
+    consentVersion: 1,
+    streamState: 'closed',
+    pendingTasks: 0,
+    pendingReviews: 0,
+  });
   const [activeView, setActiveView] = useState<WorkspaceView>('chat');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  const activePersona = useMemo(
+    () => personas.find((p) => p.id === activePersonaId) ?? personas[0],
+    [personas, activePersonaId]
+  );
+
+  const getPersonaAffinityScore = (personaId: string): number => {
+    if (previewAffinityOverride !== null) {
+      return clampAffinityScore(previewAffinityOverride);
+    }
+    return affinityStore[personaId]?.score ?? DEFAULT_INITIAL_AFFINITY;
+  };
+
+  const activeRealAffinityScore =
+    affinityStore[activePersonaId]?.score ?? DEFAULT_INITIAL_AFFINITY;
+  const effectiveAffinityScore =
+    previewAffinityOverride !== null
+      ? clampAffinityScore(previewAffinityOverride)
+      : activeRealAffinityScore;
+
+  const affinityStage = useMemo(
+    () => resolveAffinityStage(effectiveAffinityScore),
+    [effectiveAffinityScore]
+  );
+  const affinityTheme = useMemo(
+    () => getAffinityTheme(effectiveAffinityScore),
+    [effectiveAffinityScore]
+  );
+
+  const handleRecordAffinityTurn = (
+    personaId: string,
+    userText: string,
+    safetyReplaced: boolean
+  ): { upgradedTo: AffinityStageInfo | null } => {
+    const prevRecord = affinityStore[personaId];
+    const prevScore = prevRecord?.score ?? DEFAULT_INITIAL_AFFINITY;
+    const prevStage = resolveAffinityStage(prevScore);
+    const delta = calculateTurnAffinityDelta(userText, safetyReplaced);
+    if (delta <= 0) {
+      return { upgradedTo: null };
+    }
+    const nextScore = clampAffinityScore(prevScore + delta);
+    const nextStage = resolveAffinityStage(nextScore);
+    const nextStore: AffinityStoreMap = {
+      ...affinityStore,
+      [personaId]: {
+        score: nextScore,
+        turns: (prevRecord?.turns ?? 0) + 1,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    setAffinityStore(nextStore);
+    saveAffinityStore(nextStore);
+    return {
+      upgradedTo:
+        nextStage.stageIndex > prevStage.stageIndex ? nextStage : null,
+    };
+  };
+
+  const handleSelectPersona = (id: string) => {
+    setActivePersonaId(id);
+    saveActivePersonaId(id);
+  };
+
+  const handleUpdatePersonas = (
+    nextProfiles: ChatPersonaProfile[],
+    nextActiveId?: string
+  ) => {
+    setPersonas(nextProfiles);
+    savePersonaProfiles(nextProfiles);
+    if (nextActiveId) {
+      setActivePersonaId(nextActiveId);
+      saveActivePersonaId(nextActiveId);
+    }
+  };
 
   const [annotations, setAnnotations] = useState<EmotionAnnotation[]>(loadAnnotations);
   const [valence, setValence] = useState<number>(0.42);
@@ -728,18 +868,72 @@ export default function App() {
     );
   };
 
+  const userNavItems: Array<{
+    id: DaoUserViewId;
+    label: string;
+    icon: React.ReactNode;
+  }> = [
+    { id: 'user-chat', label: '情感对话', icon: <MessageSquare className="w-4 h-4" /> },
+    { id: 'user-character', label: '角色设定', icon: <UserRound className="w-4 h-4" /> },
+    { id: 'user-permissions', label: '权限给予', icon: <ShieldCheck className="w-4 h-4" /> },
+    { id: 'user-settings', label: '基本设置', icon: <SlidersHorizontal className="w-4 h-4" /> },
+  ];
+
+  const daoNavItems: Array<{
+    id: DaoDevViewId;
+    label: string;
+    icon: React.ReactNode;
+    count?: number;
+  }> = [
+    { id: 'companion', label: '伴侣与多线调试', icon: <MessageSquare className="w-4 h-4" /> },
+    { id: 'governance', label: '数据治理与血缘', icon: <ShieldCheck className="w-4 h-4" /> },
+    {
+      id: 'profile',
+      label: '用户画像与 Shadow',
+      icon: <Brain className="w-4 h-4" />,
+      count: daoSummary.pendingReviews > 0 ? daoSummary.pendingReviews : undefined,
+    },
+    {
+      id: 'tasks',
+      label: '任务网关与账本',
+      icon: <ListChecks className="w-4 h-4" />,
+      count: daoSummary.pendingTasks > 0 ? daoSummary.pendingTasks : undefined,
+    },
+    { id: 'lab', label: '回放与实验隔离', icon: <FlaskConical className="w-4 h-4" /> },
+  ];
+
   const navItems: Array<{ id: WorkspaceView; label: string; icon: React.ReactNode }> = [
-    { id: 'chat', label: '情感对话', icon: <MessageSquare className="w-4 h-4" /> },
+    { id: 'chat', label: '双环对话实验', icon: <MessageSquare className="w-4 h-4" /> },
     { id: 'map', label: '情绪平面', icon: <Compass className="w-4 h-4" /> },
     { id: 'log', label: '标注日志', icon: <Table2 className="w-4 h-4" /> },
     { id: 'lexicon', label: '词汇参考', icon: <BookOpen className="w-4 h-4" /> },
     { id: 'dual-loop', label: '双环实验台', icon: <GitBranch className="w-4 h-4" /> },
-    { id: 'settings', label: '设置', icon: <Settings className="w-4 h-4" /> },
+    { id: 'settings', label: '实验参数设置', icon: <Settings className="w-4 h-4" /> },
   ];
+
+  const userViewTitle =
+    userView === 'user-chat'
+      ? '情感对话'
+      : userView === 'user-character'
+        ? '角色设定'
+        : userView === 'user-permissions'
+          ? '权限给予'
+          : '基本设置';
+
+  const daoViewTitle =
+    daoView === 'companion'
+      ? '伴侣与多线调试'
+      : daoView === 'governance'
+        ? '个人数据治理与六维授权'
+        : daoView === 'profile'
+          ? '用户理解审查与 Shadow 心理'
+          : daoView === 'tasks'
+            ? 'Mika 任务网关与责任账本'
+            : '确定性回放与实验隔离';
 
   const viewTitle =
     activeView === 'chat'
-      ? '情感对话'
+      ? '双环对话实验'
       : activeView === 'map'
         ? '情绪平面'
         : activeView === 'log'
@@ -748,151 +942,485 @@ export default function App() {
             ? '词汇参考'
             : activeView === 'dual-loop'
               ? '双环实验台'
-              : '设置';
+              : '实验参数设置';
+
+  const isUserMode = workspaceRole === 'user';
+  const isLegacyActive = workspaceRole === 'developer' && devSection === 'legacy';
+  const isDaoVisible = isUserMode || (workspaceRole === 'developer' && devSection === 'v31');
+
+  const headerRootLabel = isUserMode ? '道·AI' : '开发者平台';
+  const headerPageTitle = isUserMode
+    ? userViewTitle
+    : devSection === 'v31'
+      ? daoViewTitle
+      : viewTitle;
 
   const sidebarContent = (
-    <div className="flex flex-col h-full bg-white border-r border-slate-200">
-      <div className="h-14 px-5 flex items-center justify-between border-b border-slate-200">
-        <span className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
-          Emotion-AI
+    <div
+      className={`flex flex-col h-full border-r transition-colors duration-500 ${
+        isUserMode
+          ? `${affinityTheme.sidebarBg} ${affinityTheme.sidebarBorder}`
+          : 'bg-white border-slate-200'
+      }`}
+    >
+      <div
+        className={`h-14 px-5 flex items-center justify-between border-b shrink-0 transition-colors duration-500 ${
+          isUserMode ? affinityTheme.sidebarDivider : 'border-slate-200'
+        }`}
+      >
+        <span
+          className={`tracking-tight whitespace-nowrap shrink-0 ${
+            isUserMode
+              ? `font-serif text-lg font-semibold ${affinityTheme.sidebarTitle}`
+              : 'text-base font-bold text-slate-900'
+          }`}
+        >
+          {isUserMode ? '道·AI' : '道·AI 开发者平台'}
         </span>
         <button
           type="button"
           onClick={() => setMobileNavOpen(false)}
           aria-label="关闭导航菜单"
-          className="lg:hidden p-1.5 text-slate-500 hover:text-slate-900 rounded-md"
+          className={`lg:hidden p-1.5 rounded-md transition-colors ${
+            isUserMode
+              ? affinityTheme.sidebarMobileClose
+              : 'text-slate-500 hover:text-slate-900'
+          }`}
         >
           <X className="w-4 h-4" />
         </button>
       </div>
 
-      <nav className="p-3 space-y-1" aria-label="工作区视图">
-        {navItems.map((item) => {
-          const active = activeView === item.id;
-          return (
+      {/* 空间切换：情感陪伴用户界面 / 工程开发者工作平台 */}
+      <div
+        className={`px-3 pt-3 pb-3 border-b shrink-0 transition-colors duration-500 ${
+          isUserMode ? affinityTheme.sidebarDivider : 'border-slate-200'
+        }`}
+      >
+        <div
+          className={`grid grid-cols-2 gap-1 p-1 rounded-lg transition-colors duration-500 ${
+            isUserMode ? affinityTheme.modeSwitchTrack : 'bg-slate-100'
+          }`}
+        >
+          <button
+            type="button"
+            onClick={() => setWorkspaceRole('user')}
+            className={`px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              isUserMode
+                ? affinityTheme.modeSwitchActiveUser
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            用户界面
+          </button>
+          <button
+            type="button"
+            onClick={() => setWorkspaceRole('developer')}
+            className={`px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              !isUserMode
+                ? 'bg-white text-slate-900 shadow-xs'
+                : affinityTheme.modeSwitchInactiveDev
+            }`}
+          >
+            开发者平台
+          </button>
+        </div>
+      </div>
+
+      {isUserMode ? (
+        <nav className="p-3.5 space-y-1.5 flex-1 overflow-y-auto" aria-label="用户界面导航">
+          {userNavItems.map((item) => {
+            const active = userView === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setUserView(item.id);
+                  setMobileNavOpen(false);
+                }}
+                className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors duration-300 whitespace-nowrap ${
+                  active ? affinityTheme.navActive : affinityTheme.navInactive
+                }`}
+              >
+                {item.icon}
+                <span className="truncate">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      ) : (
+        <div className="flex-1 overflow-y-auto p-3 space-y-5">
+          <div>
+            <p className="px-3 mb-1.5 text-xs font-medium text-slate-400">
+              V3.1 工程控制台
+            </p>
+            <nav className="space-y-1" aria-label="V3.1 工程视图">
+              {daoNavItems.map((item) => {
+                const active = devSection === 'v31' && daoView === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setDevSection('v31');
+                      setDaoView(item.id);
+                      setMobileNavOpen(false);
+                    }}
+                    className={`w-full flex items-center justify-between px-3 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
+                      active
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      {item.icon}
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    {item.count !== undefined && (
+                      <span
+                        className={`font-mono tabular-nums text-xs ${
+                          active ? 'text-slate-300' : 'text-slate-400'
+                        }`}
+                      >
+                        {item.count}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+
+          <div className="pt-4 border-t border-slate-200">
+            <p className="px-3 mb-1.5 text-xs font-medium text-slate-400">
+              情绪研究实验台
+            </p>
+            <nav className="space-y-1" aria-label="情绪研究实验视图">
+              {navItems.map((item) => {
+                const active = devSection === 'legacy' && activeView === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setDevSection('legacy');
+                      setActiveView(item.id);
+                      setMobileNavOpen(false);
+                      setConfirmReset(false);
+                    }}
+                    className={`w-full flex items-center justify-between px-3 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
+                      active
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      {item.icon}
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    {item.id === 'log' && (
+                      <span
+                        className={`font-mono tabular-nums text-xs ${
+                          active ? 'text-slate-300' : 'text-slate-400'
+                        }`}
+                      >
+                        {annotations.length}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+
+          {/* 开发者专属：好感度四阶段 UI 实时预览滑块 */}
+          <div className="pt-4 border-t border-slate-200 px-2 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-medium text-slate-700">
+                好感度 UI 预览
+              </p>
+              <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                {effectiveAffinityScore} / 100
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="inline-flex items-center gap-2 text-slate-800 font-medium truncate">
+                <span
+                  className="inline-flex w-3.5 h-3.5 rounded-sm border border-slate-300 shrink-0 overflow-hidden"
+                  aria-hidden="true"
+                >
+                  <span
+                    className="w-1/2 h-full"
+                    style={{ backgroundColor: affinityTheme.swatchBg }}
+                  />
+                  <span
+                    className="w-1/2 h-full"
+                    style={{ backgroundColor: affinityTheme.swatchAccent }}
+                  />
+                </span>
+                <span className="truncate">{affinityStage.label}</span>
+              </span>
+              <span
+                className={`text-[11px] whitespace-nowrap shrink-0 ${
+                  previewAffinityOverride !== null
+                    ? 'text-blue-700 font-medium'
+                    : 'text-slate-400'
+                }`}
+              >
+                {previewAffinityOverride !== null ? '预览覆盖中' : '真实存档'}
+              </span>
+            </div>
+
+            <input
+              type="range"
+              min={0}
+              max={100}
+              value={effectiveAffinityScore}
+              aria-label="预览用户界面好感度分值"
+              onChange={(e) =>
+                setPreviewAffinityOverride(clampAffinityScore(Number(e.target.value)))
+              }
+              className="w-full accent-slate-900 cursor-pointer"
+            />
+
+            <div className="grid grid-cols-4 gap-1">
+              {AFFINITY_STAGE_PRESETS.map((preset) => {
+                const isCurrent = affinityStage.stageId === preset.stageId;
+                return (
+                  <button
+                    key={preset.stageId}
+                    type="button"
+                    onClick={() => setPreviewAffinityOverride(preset.sampleScore)}
+                    className={`px-1.5 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                      isCurrent
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200 hover:text-slate-900'
+                    }`}
+                  >
+                    {preset.shortLabel}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-1.5 pt-0.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setWorkspaceRole('user');
+                  setMobileNavOpen(false);
+                }}
+                className="flex-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-md transition-colors whitespace-nowrap"
+              >
+                去用户界面看效果
+              </button>
+              {previewAffinityOverride !== null && (
+                <button
+                  type="button"
+                  onClick={() => setPreviewAffinityOverride(null)}
+                  title="恢复伴侣真实好感度"
+                  className="px-2 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0"
+                >
+                  恢复
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 底部摘要：用户界面展示伴侣肖像与优雅关系进度；开发者平台保留完整技术遥测与账号同步 */}
+      {isUserMode ? (
+        <div
+          className={`mt-auto p-3.5 border-t shrink-0 transition-colors duration-500 ${affinityTheme.sidebarDivider}`}
+        >
+          {activePersona && (
             <button
-              key={item.id}
               type="button"
               onClick={() => {
-                setActiveView(item.id);
+                setUserView('user-character');
                 setMobileNavOpen(false);
-                setConfirmReset(false);
               }}
-              className={`w-full flex items-center justify-between px-3 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
-                active
-                  ? 'bg-slate-900 text-white'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
+              className={`w-full text-left p-2.5 rounded-xl transition-colors duration-300 space-y-2.5 ${affinityTheme.sidebarFooterCard}`}
             >
-              <span className="flex items-center gap-2.5">
-                {item.icon}
-                <span>{item.label}</span>
-              </span>
-              {item.id === 'log' && (
-                <span
-                  className={`font-mono tabular-nums text-xs ${
-                    active ? 'text-slate-300' : 'text-slate-400'
-                  }`}
-                >
-                  {annotations.length}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </nav>
-
-      <div className="mt-auto p-4 border-t border-slate-200 space-y-4">
-        <div>
-          <p className="text-xs font-medium text-slate-500 mb-3">
-            象限分布统计
-          </p>
-          <dl className="space-y-2 text-xs">
-            {(Object.keys(QUADRANTS) as QuadrantId[]).map((qId) => (
-              <div key={qId} className="flex items-center justify-between gap-2">
-                <dt className="text-slate-600 truncate">{QUADRANTS[qId].shortLabel}</dt>
-                <dd className="font-mono tabular-nums font-medium text-slate-900">
-                  {quadrantCounts[qId]}
-                </dd>
-              </div>
-            ))}
-          </dl>
-        </div>
-
-        <div className="pt-4 border-t border-slate-200 space-y-2.5">
-          {cloudUser ? (
-            <>
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-3">
+                <PersonaAvatar
+                  personaId={activePersona.id}
+                  name={activePersona.name}
+                  className={`w-10 h-10 text-sm ${affinityTheme.portraitRing}`}
+                  roundedClassName="rounded-lg"
+                  imageFilterClassName={affinityTheme.portraitFilter}
+                  isDarkTheme={affinityTheme.isDark}
+                />
                 <div className="min-w-0">
-                  <p className="text-xs font-medium text-slate-900 truncate flex items-center gap-1.5">
-                    <Cloud className="w-3.5 h-3.5 text-blue-600 shrink-0" aria-hidden="true" />
-                    <span className="truncate">
-                      {cloudUser.displayName || cloudUser.email || '已登录用户'}
-                    </span>
+                  <p className={`text-[11px] font-medium ${affinityTheme.sidebarFooterLabel}`}>
+                    {affinityStage.label}
                   </p>
-                  <p className="text-xs text-slate-500 mt-0.5 truncate">
-                    {cloudAnnotationsLoaded ? '已连接个人云端存储' : '正在同步云端数据…'}
+                  <p
+                    className={`font-serif text-sm font-semibold truncate ${affinityTheme.textPrimary}`}
+                  >
+                    {activePersona.name}
+                  </p>
+                  <p className={`text-[11px] truncate ${affinityTheme.textMuted}`}>
+                    {activePersona.roleTitle}
+                  </p>
+                </div>
+              </div>
+              <div
+                className={`w-full h-1 ${affinityTheme.progressTrack} rounded-full overflow-hidden`}
+                aria-hidden="true"
+              >
+                <div
+                  className={`h-full ${affinityTheme.progressFill} rounded-full transition-all duration-500`}
+                  style={{
+                    width: `${Math.max(8, affinityStage.overallProgress)}%`,
+                  }}
+                />
+              </div>
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="mt-auto p-4 border-t border-slate-200 space-y-4 shrink-0">
+          {devSection === 'v31' ? (
+            <div>
+              <p className="text-xs font-medium text-slate-500 mb-2.5">
+                V3.1 作用域摘要
+              </p>
+              <dl className="space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-600">通道模式</dt>
+                  <dd className="font-medium text-slate-900">
+                    {daoSummary.mode === 'live' ? '直连 /api/dao' : '契约联调沙箱'}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-600">环境隔离</dt>
+                  <dd className="font-mono font-medium text-slate-900">{daoSummary.env}</dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-600">授权版本</dt>
+                  <dd className="font-mono tabular-nums font-medium text-slate-900">
+                    v{daoSummary.consentVersion}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-600">运行流 SSE</dt>
+                  <dd
+                    className={
+                      daoSummary.streamState === 'open'
+                        ? 'text-emerald-700 font-medium'
+                        : daoSummary.streamState === 'error'
+                          ? 'text-rose-700 font-medium'
+                          : 'text-slate-500'
+                    }
+                  >
+                    {daoSummary.streamState === 'open'
+                      ? '已连接'
+                      : daoSummary.streamState === 'connecting'
+                        ? '连接中'
+                        : daoSummary.streamState === 'error'
+                          ? '异常'
+                          : '未连接'}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+          ) : (
+            <div>
+              <p className="text-xs font-medium text-slate-500 mb-3">
+                象限分布统计
+              </p>
+              <dl className="space-y-2 text-xs">
+                {(Object.keys(QUADRANTS) as QuadrantId[]).map((qId) => (
+                  <div key={qId} className="flex items-center justify-between gap-2">
+                    <dt className="text-slate-600 truncate">{QUADRANTS[qId].shortLabel}</dt>
+                    <dd className="font-mono tabular-nums font-medium text-slate-900">
+                      {quadrantCounts[qId]}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            </div>
+          )}
+
+          <div className="pt-4 border-t border-slate-200 space-y-2.5">
+            {cloudUser ? (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-slate-900 truncate flex items-center gap-1.5">
+                      <Cloud className="w-3.5 h-3.5 text-blue-600 shrink-0" aria-hidden="true" />
+                      <span className="truncate">
+                        {cloudUser.displayName || cloudUser.email || '已登录用户'}
+                      </span>
+                    </p>
+                    <p className="text-xs text-slate-500 mt-0.5 truncate">
+                      {cloudAnnotationsLoaded ? '已连接个人云端存储' : '正在同步云端数据…'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleGoogleSignOut}
+                    disabled={isAuthBusy}
+                    aria-label="退出登录"
+                    title="退出登录"
+                    className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md transition-colors shrink-0"
+                  >
+                    <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+
+                {cloudAnnotationsLoaded && annotations.length === 0 && (
+                  <button
+                    type="button"
+                    onClick={handleMigrateLocalWorkspace}
+                    disabled={isMigratingLocal}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-45 rounded-md transition-colors"
+                  >
+                    {isMigratingLocal ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <span>{isMigratingLocal ? '迁移中…' : '导入本地数据到云端'}</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                <div>
+                  <p className="text-xs font-medium text-slate-700">云端账号同步</p>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    当前保存在本机浏览器，登录可跨设备隔离同步。
                   </p>
                 </div>
                 <button
                   type="button"
-                  onClick={handleGoogleSignOut}
-                  disabled={isAuthBusy}
-                  aria-label="退出登录"
-                  title="退出登录"
-                  className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md transition-colors shrink-0"
+                  onClick={handleGoogleSignIn}
+                  disabled={isAuthBusy || !authReady}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 disabled:opacity-45 rounded-md transition-colors"
                 >
-                  <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                </button>
-              </div>
-
-              {cloudAnnotationsLoaded && annotations.length === 0 && (
-                <button
-                  type="button"
-                  onClick={handleMigrateLocalWorkspace}
-                  disabled={isMigratingLocal}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-45 rounded-md transition-colors"
-                >
-                  {isMigratingLocal ? (
+                  {isAuthBusy ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
                   ) : (
-                    <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
+                    <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
                   )}
-                  <span>{isMigratingLocal ? '迁移中…' : '导入本地数据到云端'}</span>
+                  <span>{isAuthBusy ? '登录中…' : '使用 Google 账号登录'}</span>
                 </button>
-              )}
-            </>
-          ) : (
-            <>
-              <div>
-                <p className="text-xs font-medium text-slate-700">云端账号同步</p>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  当前保存在本机浏览器，登录可跨设备隔离同步。
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={handleGoogleSignIn}
-                disabled={isAuthBusy || !authReady}
-                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 disabled:opacity-45 rounded-md transition-colors"
-              >
-                {isAuthBusy ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                ) : (
-                  <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
-                )}
-                <span>{isAuthBusy ? '登录中…' : '使用 Google 账号登录'}</span>
-              </button>
-            </>
-          )}
+              </>
+            )}
 
-          {authError && (
-            <p className="text-xs text-rose-700" role="alert">
-              {authError}
-            </p>
-          )}
+            {authError && (
+              <p className="text-xs text-rose-700" role="alert">
+                {authError}
+              </p>
+            )}
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 
@@ -901,9 +1429,15 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex">
+    <div
+      className={`min-h-screen flex transition-colors duration-500 ${
+        isUserMode
+          ? `${affinityTheme.appBg} ${affinityTheme.appText}`
+          : 'bg-slate-50 text-slate-900'
+      }`}
+    >
       {/* 桌面端侧边栏 */}
-      <aside className="hidden lg:block w-62 shrink-0 sticky top-0 h-screen">
+      <aside className="hidden lg:block w-64 shrink-0 sticky top-0 h-screen">
         {sidebarContent}
       </aside>
 
@@ -915,47 +1449,124 @@ export default function App() {
             type="button"
             aria-label="关闭遮罩层"
             onClick={() => setMobileNavOpen(false)}
-            className="flex-1 bg-slate-900/30"
+            className={`flex-1 ${
+              isUserMode ? affinityTheme.mobileBackdrop : 'bg-slate-900/30'
+            }`}
           />
         </div>
       )}
 
       <div className="flex-1 min-w-0 flex flex-col">
         {/* 顶栏 */}
-        <header className="h-14 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-6 sticky top-0 z-20">
+        <header
+          className={`h-14 border-b px-4 sm:px-6 flex items-center justify-between gap-6 sticky top-0 z-20 transition-colors duration-500 ${
+            isUserMode
+              ? `${affinityTheme.headerBg} ${affinityTheme.headerBorder} backdrop-blur-xs`
+              : 'bg-white border-slate-200'
+          }`}
+        >
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
               aria-label="打开导航菜单"
-              className="lg:hidden p-2 -ml-2 text-slate-600 hover:text-slate-900 rounded-md"
+              className={`lg:hidden p-2 -ml-2 rounded-md transition-colors ${
+                isUserMode
+                  ? affinityTheme.headerMenuBtn
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
             >
               <Menu className="w-5 h-5" />
             </button>
             <div className="flex items-center gap-2 text-sm min-w-0">
-              <span className="text-slate-500 whitespace-nowrap shrink-0">
-                Emotion-AI
+              <span
+                className={`whitespace-nowrap shrink-0 ${
+                  isUserMode
+                    ? `font-serif ${affinityTheme.headerRootText}`
+                    : 'text-slate-500'
+                }`}
+              >
+                {headerRootLabel}
               </span>
-              <span className="text-slate-300" aria-hidden="true">/</span>
-              <h1 className="font-semibold text-slate-900 truncate">
-                {viewTitle}
+              <span
+                className={
+                  isUserMode ? affinityTheme.headerSlashText : 'text-slate-300'
+                }
+                aria-hidden="true"
+              >
+                /
+              </span>
+              <h1
+                className={`truncate ${
+                  isUserMode
+                    ? `font-serif font-semibold ${affinityTheme.headerTitleText}`
+                    : 'font-semibold text-slate-900'
+                }`}
+              >
+                {headerPageTitle}
               </h1>
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={handleExportCsv}
-            disabled={annotations.length === 0}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 transition-colors whitespace-nowrap shrink-0"
-          >
-            <Download className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>导出 CSV</span>
-          </button>
+          {!isUserMode && devSection === 'v31' && (
+            <button
+              type="button"
+              onClick={() => setDaoScopeModalOpen(true)}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Server className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>连接与作用域</span>
+            </button>
+          )}
+
+          {isLegacyActive && (
+            <button
+              type="button"
+              onClick={handleExportCsv}
+              disabled={annotations.length === 0}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>导出 CSV</span>
+            </button>
+          )}
         </header>
 
-        <main className="flex-1 p-4 sm:p-6 max-w-[1200px] w-full mx-auto space-y-6">
-          {activeView === 'chat' && (
+        <main
+          className={`flex-1 p-4 sm:p-6 w-full mx-auto space-y-6 ${
+            !isUserMode && devSection === 'v31'
+              ? 'max-w-[1440px]'
+              : isUserMode
+                ? 'max-w-[1280px]'
+                : 'max-w-[1200px]'
+          }`}
+        >
+          <DaoV31Console
+            visible={isDaoVisible}
+            isUserMode={isUserMode}
+            activeView={isUserMode ? userView : daoView}
+            scopeModalOpen={daoScopeModalOpen}
+            onCloseScopeModal={() => setDaoScopeModalOpen(false)}
+            onNavigateUserView={setUserView}
+            personas={personas}
+            activePersonaId={activePersonaId}
+            onSelectPersona={handleSelectPersona}
+            onUpdatePersonas={handleUpdatePersonas}
+            affinityStage={affinityStage}
+            affinityTheme={affinityTheme}
+            getPersonaAffinityScore={getPersonaAffinityScore}
+            onRecordAffinityTurn={handleRecordAffinityTurn}
+            appSettings={appSettings}
+            onChangeAppSettings={setAppSettings}
+            cloudUser={cloudUser}
+            authReady={authReady}
+            isAuthBusy={isAuthBusy}
+            onSignIn={handleGoogleSignIn}
+            onSignOut={handleGoogleSignOut}
+            onSummaryChange={setDaoSummary}
+          />
+
+          {isLegacyActive && activeView === 'chat' && (
             <ChatWorkspace
               cloudUser={cloudUser}
               deepseekModel={appSettings.deepseekModel}
@@ -965,7 +1576,7 @@ export default function App() {
             />
           )}
 
-          {activeView === 'map' && (
+          {isLegacyActive && activeView === 'map' && (
             <>
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
                 {/* 交互式环形情绪平面 */}
@@ -1232,7 +1843,7 @@ export default function App() {
             </>
           )}
 
-          {activeView === 'log' && (
+          {isLegacyActive && activeView === 'log' && (
             <section className="space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
@@ -1358,7 +1969,7 @@ export default function App() {
             </section>
           )}
 
-          {activeView === 'lexicon' && (
+          {isLegacyActive && activeView === 'lexicon' && (
             <section className="space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
@@ -1459,7 +2070,7 @@ export default function App() {
             </section>
           )}
 
-          {activeView === 'dual-loop' && (
+          {isLegacyActive && activeView === 'dual-loop' && (
             <DualLoopLab
               annotations={annotations}
               cloudUser={cloudUser}
@@ -1469,7 +2080,7 @@ export default function App() {
             />
           )}
 
-          {activeView === 'settings' && (
+          {isLegacyActive && activeView === 'settings' && (
             <SettingsView
               settings={appSettings}
               cloudUser={cloudUser}
